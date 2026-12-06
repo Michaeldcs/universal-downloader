@@ -58,9 +58,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -208,7 +205,6 @@ fun GlassSurface(
     onClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
-    var surfaceOffset by remember { mutableStateOf(Offset.Zero) }
     var touchPos by remember { mutableStateOf<Offset?>(null) }
     var pressed by remember { mutableStateOf(false) }
     // Brilho que segue o dedo: entra rápido, some devagar ao soltar.
@@ -226,9 +222,6 @@ fun GlassSurface(
         ),
         label = "pressScale"
     )
-    val config = LocalConfiguration.current
-    val screenWidth = config.screenWidthDp.dp
-    val screenHeight = config.screenHeightDp.dp
     val interactionSource = remember { MutableInteractionSource() }
 
     Box(
@@ -240,7 +233,6 @@ fun GlassSurface(
                 scaleX = scale
                 scaleY = scale
             }
-            .onGloballyPositioned { surfaceOffset = it.positionInRoot() }
             // Observa o dedo SEM consumir os eventos: botões e campos
             // dentro da superfície continuam recebendo os toques.
             .pointerInput(Unit) {
@@ -297,15 +289,16 @@ fun GlassSurface(
             }
     ) {
         if (frosted) {
-            // Cópia desfocada do fundo ambiente, alinhada com a posição
-            // real da superfície na tela (vidro fosco).
+            // v1.0.6: o fundo fosco tem o tamanho DA SUPERFÍCIE
+            // (matchParentSize). Antes ele tinha o tamanho da TELA
+            // (screenWidth x screenHeight) e esticava a superfície até
+            // ocupar a tela inteira — na Home, o campo de link virava um
+            // cartão gigante e empurrava Vídeo/Áudio, qualidade, Baixar e
+            // pasta para fora da vista. O desfoque continua o mesmo, só
+            // desenhado no tamanho certo.
             Box(
                 modifier = Modifier
-                    .size(screenWidth, screenHeight)
-                    .graphicsLayer {
-                        translationX = -surfaceOffset.x
-                        translationY = -surfaceOffset.y
-                    }
+                    .matchParentSize()
                     .blur(26.dp)
             ) {
                 AmbientBackground(modifier = Modifier.fillMaxSize())

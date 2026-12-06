@@ -447,13 +447,45 @@ private fun QualitySection(
             fontSize = 14.sp
         )
         if (info == null) {
-            Text(
-                text = if (analyzing) "Buscando qualidades…" else "720p • 1080p • 1440p • 4K (conforme a fonte)",
-                color = TextSecondary,
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (analyzing) {
+                Text(
+                    text = "Buscando qualidades…",
+                    color = TextSecondary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            } else Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                // v1.0.6: dá para escolher a qualidade ANTES de colar o
+                // link — antes só aparecia um texto ("720p • 1080p…") e os
+                // chips só existiam depois da análise. A análise mantém a
+                // escolha quando a fonte tem; senão usa a maior disponível
+                // até a escolha.
+                if (uiState.selectedType == DownloadType.VIDEO) {
+                    listOf("720p", "1080p", "1440p", "2160p").forEach { quality ->
+                        GlassChip(
+                            label = qualityDisplayName(quality),
+                            selected = uiState.selectedVideoQuality == quality,
+                            onClick = { onSelectVideoQuality(quality) },
+                            compact = true
+                        )
+                    }
+                } else {
+                    listOf("128", "192", "320").forEach { kbps ->
+                        GlassChip(
+                            label = "$kbps kbps",
+                            selected = uiState.selectedAudioBitrate == kbps,
+                            onClick = { onSelectAudioBitrate(kbps) },
+                            compact = true
+                        )
+                    }
+                }
+            }
         } else Row(
             modifier = Modifier
                 .weight(1f)

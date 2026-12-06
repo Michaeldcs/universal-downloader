@@ -130,10 +130,23 @@ class MainViewModel(private val repository: DownloadRepository) : ViewModel() {
             when (result) {
                 is ExtractionResult.Success -> {
                     val info = result.info
-                    val defaultQuality = defaultVideoQuality(info)
+                    // v1.0.6: respeita a qualidade que o usuário já escolheu
+                    // na tela (720p/1080p/1440p/4K) quando a fonte tem; senão
+                    // cai para a maior disponível até a escolha dele — nunca
+                    // volta sozinha para 1080p por cima da escolha dele.
+                    val availableLabels = info.videoFormats.map { it.qualityLabel }.toSet()
+                    val chosen = _uiState.value.selectedVideoQuality
+                    val chosenHeight = chosen.removeSuffix("p").toIntOrNull() ?: 1080
+                    val keptQuality = when {
+                        chosen in availableLabels -> chosen
+                        else -> info.videoFormats
+                            .filter { it.height <= chosenHeight }
+                            .maxByOrNull { it.height }?.qualityLabel
+                            ?: defaultVideoQuality(info)
+                    }
                     _uiState.value = _uiState.value.copy(
                         analysis = AnalysisState.Ready(info),
-                        selectedVideoQuality = defaultQuality,
+                        selectedVideoQuality = keptQuality,
                         clipboardSuggestion = null
                     )
                     if (downloadAfterAnalysis) {
