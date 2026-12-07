@@ -15,7 +15,11 @@ class UpdateWiringTest {
     private val app: File = listOfNotNull(
         System.getProperty("ud.src")?.let { File(it).parentFile?.parentFile?.parentFile },
         File("."), File("app")
-    ).first { File(it, "build.gradle.kts").isFile && File(it, "src/main/AndroidManifest.xml").isFile }
+    ).map { it.absoluteFile }
+        .first { File(it, "build.gradle.kts").isFile && File(it, "src/main/AndroidManifest.xml").isFile }
+
+    /** The repo root (the module dir's parent). absoluteFile above is what makes parentFile non-null. */
+    private val root: File get() = app.parentFile ?: app
 
     private fun read(path: String) = File(app, path).readText()
 
@@ -34,16 +38,16 @@ class UpdateWiringTest {
             .forEach { assertTrue(it, gradle.contains(it)) }
         assertTrue(gradle.contains("throw GradleException("))
         assertTrue(gradle.contains("signingConfig = if (releaseSigningReady) signingConfigs.getByName(\"release\") else null"))
-        val ignore = File(app.parentFile, ".gitignore").readText()
+        val ignore = File(root, ".gitignore").readText()
         listOf("keystore.properties", "*.jks", "*.keystore").forEach { assertTrue(it, ignore.contains(it)) }
-        assertTrue("no keystore committed", app.parentFile.walkTopDown()
+        assertTrue("no keystore committed", root.walkTopDown()
             .filter { !it.path.contains("/build/") && !it.path.contains("/.git/") }
             .none { it.extension == "jks" || it.extension == "keystore" || it.name == "keystore.properties" })
     }
 
     @Test
     fun workflowDecodesKeystoreBuildsReleaseAndPublishes() {
-        val workflow = File(app.parentFile, ".github/workflows/build-apk.yml").readText()
+        val workflow = File(root, ".github/workflows/build-apk.yml").readText()
         listOf("secrets.UD_KEYSTORE_BASE64", "secrets.UD_KEYSTORE_PASSWORD", "secrets.UD_KEY_ALIAS",
             "secrets.UD_KEY_PASSWORD", "base64 --decode", "assembleRelease", "apksigner\" verify",
             "UniversalDownloader-v\${{ env.APP_VERSION }}", "gh release create", "testDebugUnitTest")
