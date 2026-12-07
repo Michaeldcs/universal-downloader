@@ -16,8 +16,8 @@ android {
         applicationId = "com.universaldownloader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.0.4"
+        versionCode = 9
+        versionName = "1.0.8"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -46,6 +46,20 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+        jniLibs {
+            // v1.0.5 — OBRIGATÓRIO para o yt-dlp funcionar no aparelho.
+            // O youtubedl-android executa binários empacotados como .so
+            // (libpython.zip.so, libffmpeg.so, libaria2c.so, libqjs.so) a
+            // partir do nativeLibraryDir. Com minSdk >= 23 o AGP 8 deixa as
+            // libs nativas COMPRIMIDAS dentro do APK (extractNativeLibs=false)
+            // e esse diretório fica vazio — o YoutubeDL.init() falhava com
+            // "failed to initialize" e o motor yt-dlp ficava DESABILITADO
+            // em todo aparelho (era o aviso "Modo direto ativo"). Isto
+            // equivale a android:extractNativeLibs="true".
+            useLegacyPackaging = true
+            // ffmpeg-kit e youtubedl-android podem trazer o mesmo runtime C++.
+            pickFirsts += "**/libc++_shared.so"
         }
     }
     splits {
@@ -88,21 +102,26 @@ dependencies {
 
     // Real media extraction (no DRM): NewPipe Extractor covers YouTube, SoundCloud, PeerTube, Bandcamp, media.ccc.de
     // O JitPack usa a tag do GitHub COMO versão — a tag é "v0.25.2" (com "v"); sem o "v" o JitPack responde 404.
-    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.25.2")
-    // yt-dlp wrapper para TikTok / Instagram / Facebook / X.
-    // v1.0.3: o upgrade para o youtubedl-android 0.18.1 (Maven Central,
-    // `io.github.junkfood02.youtubedl-android:library`) foi TENTADO e
-    // ABANDONADO: o artefato existe no Central e no espelho Google
-    // (POM/AAR/.module retornam HTTP 200 via curl), mas o Gradle aqui
-    // não resolve o módulo (FAILED persistente, sem erro de transferência
-    // capturado; o proxy de saída reseta conexões de forma intermitente —
-    // ver log do `:app:dependencies`). Como o yt-dlp empacotado pode ser
-    // atualizado em runtime pelo próprio `YoutubeDL.updateYoutubeDL`
-    // (v1.0.3: atualização pró-ativa 1x/24h em `YtDlpEngine`), o 0.15.0
-    // continua valendo: o binário 2023.03.04 é substituído por um yt-dlp
-    // atual na primeira execução com internet. Reavaliar o 0.18.1 quando
-    // a rede do sandbox estabilizar.
-    implementation("com.github.yausername:youtubedl-android:0.15.0")
+    // v1.0.5: v0.25.2 -> v0.27.1. A 0.25.2 sofria com o "SABR" do YouTube:
+    // os formatos adaptativos (720p/1080p/1440p/4K) não vinham e só sobrava
+    // o progressivo 360p (itag 18) — era a "qualidade 320p" do usuário.
+    // A v0.26.3 trocou o cliente do player para contornar o SABR e a
+    // v0.27.x atualizou o n-sig (evita estrangulamento do download).
+    // A v0.27 exige Java 17 (o projeto já compila com 17).
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")
+    // yt-dlp (youtubedl-android) — v1.0.5: 0.15.0 (JitPack, 2023, Python 3.8)
+    // -> 0.18.1 (Maven Central, fork mantido pelo autor do Seal). Motivos:
+    // (1) o yt-dlp atual não roda mais no Python 3.8 do 0.15.0 — a
+    // atualização automática do binário deixava o motor quebrado;
+    // (2) o 0.18 traz o QuickJS (--js-runtimes) que o YouTube exige hoje;
+    // (3) a API usada aqui (YoutubeDL.init/execute/getInfo/
+    // destroyProcessById/updateYoutubeDL, FFmpeg/Aria2c.getInstance().init)
+    // é a mesma. O módulo ffmpeg é necessário para o yt-dlp MESCLAR vídeo
+    // + áudio (sem ele o yt-dlp caía no formato único 360p).
+    val youtubedlAndroid = "0.18.1"
+    implementation("io.github.junkfood02.youtubedl-android:library:$youtubedlAndroid")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid")
+    implementation("io.github.junkfood02.youtubedl-android:aria2c:$youtubedlAndroid")
 
     // FFmpeg for merging separate video+audio streams and for MP3 audio extraction
     implementation("com.arthenica:ffmpeg-kit-min:6.0-2")

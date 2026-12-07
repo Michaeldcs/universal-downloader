@@ -16,6 +16,7 @@ import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
 import org.schabi.newpipe.extractor.exceptions.GeographicRestrictionException
 import org.schabi.newpipe.extractor.exceptions.PaidContentException
 import org.schabi.newpipe.extractor.exceptions.PrivateContentException
+import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamType
 import org.schabi.newpipe.extractor.stream.VideoStream
@@ -68,15 +69,20 @@ class YouTubeExtractor : VideoExtractor {
                 // Áudio do YouTube Music etc.: trata como vídeo sem streams de vídeo.
             }
 
-            val videoFormats = mapVideoStreams(info.videoStreams, videoOnly = false) +
-                mapVideoStreams(info.videoOnlyStreams, videoOnly = true)
+            val videoFormats = limitToHd(
+                mapVideoStreams(info.videoStreams, videoOnly = false) +
+                    mapVideoStreams(info.videoOnlyStreams, videoOnly = true)
+            )
             val audioFormats = mapAudioStreams(info)
 
             if (videoFormats.isEmpty() && audioFormats.isEmpty()) {
                 return@withContext ExtractionResult.Failure(
                     "Não foi encontrado nenhum formato baixável para este vídeo. " +
                         "Ele pode estar protegido por DRM ou indisponível.",
-                    platform = Platform.YOUTUBE
+                    platform = Platform.YOUTUBE,
+                    // v1.0.7 — o yt-dlp ainda pode achar formatos que o
+                    // NewPipe não viu; deixa o registro tentar o próximo.
+                    canFallback = true
                 )
             }
 
@@ -141,8 +147,14 @@ class YouTubeExtractor : VideoExtractor {
             }
             ExtractionResult.Failure(
                 "Não foi possível analisar este link do YouTube. " +
-                    "Verifique o link e a sua conexão e tente novamente.",
-                platform = Platform.YOUTUBE
+                    "Verifique o link e a sua conexão e tente novamente. " +
+                    // v1.0.7 — a classe da exceção vai no texto para o
+                    // diagnóstico (o usuário manda o print); e o yt-dlp
+                    // ainda pode resolver o link quando o NewPipe falha.
+                    "(${e.javaClass.simpleName})",
+                platform = Platform.YOUTUBE,
+                canRetry = true,
+                canFallback = true
             )
         }
     }
@@ -180,6 +192,15 @@ class YouTubeExtractor : VideoExtractor {
         // altura -> (formato, bitrate médio em bits/s, para desempate)
         val byHeight = linkedMapOf<Int, Pair<VideoFormat, Int>>()
         for (stream in streams) {
+            // v1.0.5: só URLs baixáveis direto. Na NewPipe 0.26+/0.27 alguns
+            // clientes devolvem streams por MANIFESTO (DASH/HLS) — o
+            // "content" aí é o texto/URL do manifesto, não o vídeo. HLS
+            // muxado (com áudio) ainda serve: o worker baixa via FFmpeg.
+            if (!stream.isUrl) continue
+            val method = stream.deliveryMethod
+            val usable = method == DeliveryMethod.PROGRESSIVE_HTTP ||
+                (method == DeliveryMethod.HLS && !videoOnly)
+            if (!usable) continue
             val contentUrl = stream.content ?: continue
             val height = parseHeight(stream.resolution) ?: continue
             if (height <= 0) continue
@@ -204,20 +225,25 @@ class YouTubeExtractor : VideoExtractor {
                 byHeight[height] = format to stream.bitrate
             }
         }
-        val allowed = setOf(720, 1080, 1440, 2160)
-        val offered = byHeight.values.map { it.first }.filter { it.height in allowed }
-        val result = if (offered.isNotEmpty()) {
-            offered
-        } else {
-            // Fallback: nenhuma altura padrão disponível — oferece a maior que existe.
-            byHeight.values.map { it.first }.maxByOrNull { it.height }?.let { listOf(it) } ?: emptyList()
-        }
-        return result.sortedBy { it.height }
+        return byHeight.values.map { it.first }.sortedBy { it.height }
     }
+
+    /**
+     * v1.0.5: aplica o mínimo de 720p sobre TODOS os formatos juntos
+     * (progressivos + vídeo-only). Antes o filtro era por grupo: como o
+     * progressivo só existe em 360p, ele sempre entrava como "fallback" e
+     * o 360p aparecia na lista mesmo com 720p/1080p/4K disponíveis.
+     * Só quando a fonte realmente não tem nada a partir de 720p é que a
+     * maior altura existente é oferecida (nunca inventa qualidade).
+     */
+    private fun limitToHd(formats: List<VideoFormat>): List<VideoFormat> =
+        // v1.0.8: piso 720p e teto 2160p na política única do app.
+        com.universaldownloader.core.model.QualityPolicy.offer(formats)
 
     private fun mapAudioStreams(info: StreamInfo): List<AudioFormat> {
         val byBitrate = linkedMapOf<Int, AudioFormat>()
         for (stream in info.audioStreams) {
+            if (!stream.isUrl || stream.deliveryMethod != DeliveryMethod.PROGRESSIVE_HTTP) continue
             val contentUrl = stream.content ?: continue
             // averageBitrate vem em bits/s; converte para kbps.
             val kbps = (stream.averageBitrate / 1000).coerceAtLeast(1)

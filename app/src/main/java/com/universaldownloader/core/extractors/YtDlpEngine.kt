@@ -256,15 +256,116 @@ class YtDlpEngine(
         }
     }
 
+    // ------------------------------------------- uso x atualização (v1.0.8)
+
     /**
-     * v1.0.3 — atualização pró-ativa do yt-dlp, como o Seal faz:
-     * `YoutubeDL.updateYoutubeDL(STABLE)` baixa o binário yt-dlp atual do
-     * GitHub (releases) quando o empacotado (2023.03.04) está desatualizado.
-     * No máximo 1 tentativa a cada 24h, em segundo plano, com falhas
-     * silenciosas (sem rede, GitHub fora, timeout de 10s do download — o
-     * app segue com o binário empacotado). O instante da tentativa é
-     * registrado ANTES de tentar, para uma falha não gerar retentativa a
-     * cada abertura do app. Nunca bloqueia análise nem download.
+     * Trava leitores/escritor: análises e downloads são "usos" (vários ao
+     * mesmo tempo); a atualização e o reparo são exclusivos — o
+     * `updateYoutubeDL` da biblioteca APAGA o diretório do yt-dlp e copia o
+     * binário novo, o que quebrava uma análise/download em andamento.
+     */
+    private val useLock = Any()
+    private var activeUses = 0
+    @Volatile
+    private var exclusiveBusy = false
+
+    /**
+     * Executa [block] como um "uso" do yt-dlp: espera uma atualização/reparo
+     * em andamento terminar (até [EXCLUSIVE_WAIT_MS]) e impede que outra
+     * comece enquanto [block] roda.
+     */
+    suspend fun <T> withEngine(block: suspend () -> T): T {
+        val deadline = System.currentTimeMillis() + EXCLUSIVE_WAIT_MS
+        while (true) {
+            val entered = synchronized(useLock) {
+                if (!exclusiveBusy) {
+                    activeUses++
+                    true
+                } else {
+                    false
+                }
+            }
+            if (entered) break
+            if (System.currentTimeMillis() > deadline) break // não trava para sempre
+            kotlinx.coroutines.delay(250)
+        }
+        try {
+            return block()
+        } finally {
+            synchronized(useLock) { if (activeUses > 0) activeUses-- }
+        }
+    }
+
+    /**
+     * Roda [block] com exclusividade: espera os usos em andamento
+     * terminarem (até [EXCLUSIVE_WAIT_MS]); se não terminarem, desiste e
+     * devolve null (nunca interrompe um download no meio).
+     */
+    private suspend fun <T> exclusive(block: suspend () -> T): T? {
+        val deadline = System.currentTimeMillis() + EXCLUSIVE_WAIT_MS
+        while (true) {
+            val acquired = synchronized(useLock) {
+                if (!exclusiveBusy && activeUses == 0) {
+                    exclusiveBusy = true
+                    true
+                } else {
+                    false
+                }
+            }
+            if (acquired) break
+            if (System.currentTimeMillis() > deadline) return null
+            kotlinx.coroutines.delay(500)
+        }
+        try {
+            return block()
+        } finally {
+            synchronized(useLock) { exclusiveBusy = false }
+        }
+    }
+
+    /**
+     * Atualização do yt-dlp AGORA (canal STABLE), com exclusividade.
+     * Usada pela análise quando o yt-dlp falha (binário possivelmente
+     * desatualizado). Null quando não deu para atualizar.
+     */
+    suspend fun updateNow(): YoutubeDL.UpdateStatus? {
+        val update = updateBlock ?: return null
+        if (state.value !is State.Ready) return null
+        return exclusive {
+            runCatching { recordUpdateAttempt(System.currentTimeMillis()) }
+            runCatching { update() }.getOrNull()
+        }
+    }
+
+    /**
+     * v1.0.8 — REPARO em tempo de execução: o init "aceita" um diretório
+     * corrompido com a versão certa (relatório v2, §5.3) e o erro só
+     * aparece ao executar. Apaga o diretório do motor e inicializa de novo,
+     * UMA vez, com exclusividade. Devolve o estado final.
+     */
+    suspend fun repair(): State {
+        val result = exclusive {
+            logWarn("Reparando o yt-dlp: apagando o diretório do motor e inicializando de novo.")
+            runCatching { wipeEngineDir() }
+            runCatching { initBlock() }
+        } ?: return state.value
+        _state.value = result.fold(
+            onSuccess = { State.Ready },
+            onFailure = { e -> State.Disabled(describeInitError(e)) }
+        )
+        return state.value
+    }
+
+    /**
+     * v1.0.3 / v1.0.8 — atualização pró-ativa do yt-dlp, como o Seal faz
+     * (relatório v2, §5): `updateYoutubeDL(STABLE)` consulta a API do
+     * GitHub (releases/latest do yt-dlp) e baixa o binário novo. No máximo
+     * 1 tentativa a cada 24h, em segundo plano, silenciosa (sem rede ou
+     * GitHub fora: segue com o binário atual). O instante é registrado
+     * ANTES de tentar, para uma falha não gerar retentativa a cada
+     * abertura. v1.0.8: com exclusividade ([exclusive]) — nunca troca o
+     * binário no meio de uma análise/download — e também disparável na
+     * volta do app ao primeiro plano ([maybeUpdate]), não só no init.
      */
     private fun maybeUpdateYtDlp() {
         val update = updateBlock ?: return
@@ -273,16 +374,24 @@ class YtDlpEngine(
         if (now - last < UPDATE_INTERVAL_MS) return
         runCatching { recordUpdateAttempt(now) }
         scope.launch {
-            val status = runCatching { update() }.getOrNull()
+            val status = exclusive { runCatching { update() }.getOrNull() }
             when (status) {
                 YoutubeDL.UpdateStatus.DONE ->
                     logInfo("yt-dlp atualizado para a versão estável mais recente.")
                 YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE ->
                     logInfo("yt-dlp já está na versão estável mais recente.")
                 else ->
-                    logWarn("Atualização pró-ativa do yt-dlp não concluiu (sem rede ou GitHub fora do ar).")
+                    logWarn("Atualização pró-ativa do yt-dlp não concluiu (sem rede, GitHub fora do ar ou motor em uso).")
             }
         }
+    }
+
+    /**
+     * Gatilho público da atualização 1x/24h (chamado na abertura e quando
+     * o app volta ao primeiro plano). Só age com o motor Ready.
+     */
+    fun maybeUpdate() {
+        if (state.value is State.Ready) maybeUpdateYtDlp()
     }
 
     /**
@@ -326,6 +435,31 @@ class YtDlpEngine(
         /** Intervalo mínimo entre tentativas de atualização do yt-dlp (24h). */
         const val UPDATE_INTERVAL_MS = 24L * 60 * 60 * 1000
 
+        /** Espera máxima por exclusividade (update/reparo) ou pelo fim dela. */
+        const val EXCLUSIVE_WAIT_MS = 10L * 60 * 1000
+
+        /**
+         * v1.0.8: false quando o `Aria2c.init()` falhou — o download via
+         * yt-dlp usa então o downloader nativo dele (sem aria2c).
+         */
+        @Volatile
+        var aria2cReady: Boolean = true
+
+        /**
+         * Erros do yt-dlp que indicam instalação QUEBRADA (binário/Python
+         * corrompido ou ausente), não problema da página: aí o certo é o
+         * [repair], não a atualização.
+         */
+        fun looksLikeBrokenInstall(message: String): Boolean {
+            val lower = message.lowercase()
+            return listOf(
+                "error=2", "error=13", "no such file", "permission denied",
+                "exec format", "cannot execute", "modulenotfounderror",
+                "importerror", "syntaxerror", "zipimport", "bad magic number",
+                "not a valid", "python: not found"
+            ).any { lower.contains(it) }
+        }
+
         /** SharedPreferences do motor (só o instante da última atualização). */
         private const val PREFS_NAME = "ytdlp_engine_prefs"
         private const val PREF_LAST_UPDATE_ATTEMPT_MS = "last_update_attempt_ms"
@@ -339,12 +473,22 @@ class YtDlpEngine(
                 initBlock = {
                     val appContext = context.applicationContext
                     YoutubeDL.init(appContext)
+                    // v1.0.5: o FFmpeg do youtubedl-android NUNCA era
+                    // inicializado. Sem FFmpeg.init() o yt-dlp não consegue
+                    // mesclar vídeo + áudio separados (DASH) e, com o seletor
+                    // "bv+ba/b", caía para o formato único "b" — no YouTube
+                    // é o progressivo 360p. Falha aqui não derruba o motor
+                    // (o download ainda funciona pelo caminho direto + o
+                    // FFmpegKit do app), mas é registrada.
+                    runCatching { com.yausername.ffmpeg.FFmpeg.getInstance().init(appContext) }
+                        .onFailure { runCatching { Log.w(TAG, "Falha ao inicializar o FFmpeg do yt-dlp (merge pelo yt-dlp indisponível).", it) } }
                     // v1.0.3 (Seal): o aria2c é inicializado à parte, no
                     // App.onCreate dele. Melhor esforço aqui: se a
                     // extração do aria2c falhar, o motor continua Ready
                     // (o download via yt-dlp cai para o caminho OkHttp).
-                    runCatching { com.yausername.aria2c.Aria2c.getInstance().init(appContext) }
-                        .onFailure { runCatching { Log.w(TAG, "Falha ao inicializar o aria2c (download via yt-dlp indisponível).", it) } }
+                    aria2cReady = runCatching { com.yausername.aria2c.Aria2c.getInstance().init(appContext) }
+                        .onFailure { runCatching { Log.w(TAG, "Falha ao inicializar o aria2c (download via yt-dlp segue com o downloader nativo).", it) } }
+                        .isSuccess
                 },
                 freeSpaceBytes = { context.noBackupFilesDir.usableSpace },
                 wipeEngineDir = {

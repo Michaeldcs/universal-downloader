@@ -304,4 +304,76 @@ class YtDlpEngineTest {
         assertTrue("Falha na atualização não deveria tirar o Ready: $state", state is YtDlpEngine.State.Ready)
         assertTrue("Estado deveria continuar Ready", engine.state.value is YtDlpEngine.State.Ready)
     }
+
+    // ---------------------------------------------- v1.0.8: uso x update ---
+
+    @Test
+    fun updateWaitsForActiveUseAndNeverOverlaps() = runBlocking {
+        val inUse = java.util.concurrent.atomic.AtomicBoolean(false)
+        val overlapped = java.util.concurrent.atomic.AtomicBoolean(false)
+        val engine = YtDlpEngine.createForTest(
+            initBlock = {},
+            scope = testScope(),
+            updateBlock = {
+                if (inUse.get()) overlapped.set(true)
+                YoutubeDL.UpdateStatus.DONE
+            },
+            lastUpdateAttemptMs = { System.currentTimeMillis() } // sem update automático
+        )
+        assertTrue(engine.awaitReady(10_000) is YtDlpEngine.State.Ready)
+        val use = async(Dispatchers.Default) {
+            engine.withEngine {
+                inUse.set(true)
+                kotlinx.coroutines.delay(800)
+                inUse.set(false)
+            }
+        }
+        kotlinx.coroutines.delay(100)
+        val status = engine.updateNow()
+        use.await()
+        assertEquals(YoutubeDL.UpdateStatus.DONE, status)
+        assertTrue("A atualização nunca pode rodar durante um uso do yt-dlp", !overlapped.get())
+    }
+
+    @Test
+    fun repairWipesAndReinitializes() = runBlocking {
+        val inits = java.util.concurrent.atomic.AtomicInteger(0)
+        val wipes = java.util.concurrent.atomic.AtomicInteger(0)
+        val engine = YtDlpEngine.createForTest(
+            initBlock = { inits.incrementAndGet() },
+            scope = testScope(),
+            wipeEngineDir = { wipes.incrementAndGet() }
+        )
+        assertTrue(engine.awaitReady(10_000) is YtDlpEngine.State.Ready)
+        val state = engine.repair()
+        assertTrue("Reparo deveria terminar Ready: $state", state is YtDlpEngine.State.Ready)
+        assertEquals("Reparo apaga o diretório 1x", 1, wipes.get())
+        assertEquals("Init original + reinit do reparo", 2, inits.get())
+    }
+
+    @Test
+    fun brokenInstallDetection() {
+        assertTrue(YtDlpEngine.looksLikeBrokenInstall("Cannot run program \"python\": error=2, No such file or directory"))
+        assertTrue(YtDlpEngine.looksLikeBrokenInstall("ModuleNotFoundError: No module named 'yt_dlp'"))
+        assertTrue(!YtDlpEngine.looksLikeBrokenInstall("ERROR: [youtube] abc: Sign in to confirm you're not a bot"))
+    }
+
+    @Test
+    fun maybeUpdateRespectsDailyInterval() = runBlocking {
+        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        var last = 0L
+        val engine = YtDlpEngine.createForTest(
+            initBlock = {},
+            scope = testScope(),
+            updateBlock = { calls.incrementAndGet(); YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE },
+            lastUpdateAttemptMs = { last },
+            recordUpdateAttempt = { last = it }
+        )
+        assertTrue(engine.awaitReady(10_000) is YtDlpEngine.State.Ready)
+        kotlinx.coroutines.delay(300) // update automático pós-init
+        engine.maybeUpdate()
+        engine.maybeUpdate()
+        kotlinx.coroutines.delay(300)
+        assertEquals("No máximo 1 atualização por 24h", 1, calls.get())
+    }
 }

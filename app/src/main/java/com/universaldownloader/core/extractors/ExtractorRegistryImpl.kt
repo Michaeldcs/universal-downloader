@@ -27,8 +27,12 @@ import com.universaldownloader.core.model.Platform
  * devolvida quando não há nenhuma outra falha na cadeia (ex.:
  * TikTok/Instagram, que só têm o yt-dlp).
  *
- * Ordem: YouTube → Vimeo → Direto social (X/Pinterest/Facebook) →
- * Social via yt-dlp (TikTok/Instagram/Facebook/X) → Direto (.mp4/.m3u8).
+ * Ordem (v1.0.8, montada no RepositoryProvider): yt-dlp
+ * ([SocialExtractor], PRIMÁRIO para YouTube/X/Pinterest/Facebook/
+ * Instagram/TikTok/Vimeo) → NewPipe (YouTube) → Vimeo → Direto social
+ * (X/Pinterest/Facebook) → Direto (.mp4/.m3u8). Como o yt-dlp vem
+ * primeiro, a falha dele (menos DRM) é "leve" e os extratores próprios
+ * tentam em seguida.
  */
 class ExtractorRegistryImpl(
     private val extractors: List<VideoExtractor>

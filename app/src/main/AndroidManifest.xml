@@ -45,6 +45,24 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!--
+            v1.0.5 — CAUSA DO CRASH AO TOCAR EM "BAIXAR".
+            O DownloadWorker chama setForeground() com o tipo dataSync. A
+            partir do Android 14 (targetSdk 34+), o serviço que o
+            WorkManager usa para isso (SystemForegroundService) PRECISA
+            declarar foregroundServiceType="dataSync" no manifesto; sem isso
+            o startForeground() lança IllegalArgumentException /
+            MissingForegroundServiceTypeException na thread principal,
+            DENTRO do serviço — fora do try/catch do worker — e o processo
+            inteiro morre ("o app fecha"). O WorkManager reagenda o trabalho
+            e, ao abrir o app de novo, o download aparecia em 0% e depois
+            "baixava sozinho". Declarar o tipo aqui resolve.
+        -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
     </application>
 
 </manifest>

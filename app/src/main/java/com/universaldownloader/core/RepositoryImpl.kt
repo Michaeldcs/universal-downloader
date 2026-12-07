@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.universaldownloader.core.download.DownloadDao
@@ -73,25 +74,54 @@ class RepositoryImpl(
         internal fun chooseStreams(
             info: VideoInfo,
             type: DownloadType,
-            qualityLabel: String
+            qualityLabel: String,
+            /** v1.0.8: true quando o USUÁRIO escolheu a qualidade na tela. */
+            explicitFormat: Boolean = false
         ): ChosenStreams = when (type) {
             DownloadType.VIDEO -> {
+                val requestedHeight = qualityLabel.filter { it.isDigit() }.toIntOrNull()
+                // v1.0.8: na mesma altura, URL não-HLS primeiro — o fallback
+                // OkHttp nunca baixa .m3u8 (só o yt-dlp mexe em HLS).
+                val exact = info.videoFormats
+                    .filter { it.qualityLabel == qualityLabel }
+                    .sortedBy { isHlsUrl(it.url) }
+                // v1.0.5: nunca escolhe ABAIXO do pedido quando a fonte tem
+                // o pedido. Sem o rótulo exato, usa a menor altura >= pedida
+                // e, só se não houver, a maior disponível (o teto real da
+                // fonte — nunca inventa qualidade).
+                val fallback = requestedHeight?.let { h ->
+                    info.videoFormats.filter { it.height >= h }.minByOrNull { it.height }
+                } ?: info.videoFormats.maxByOrNull { it.height }
                 val video = if (info.platform == Platform.YOUTUBE) {
-                    info.videoFormats.firstOrNull { it.videoOnly && it.qualityLabel == qualityLabel }
-                        ?: info.videoFormats.firstOrNull { it.qualityLabel == qualityLabel }
-                        ?: info.videoFormats.maxByOrNull { it.height }
+                    exact.firstOrNull { it.videoOnly }
+                        ?: exact.firstOrNull()
+                        ?: fallback
                         ?: throw IllegalArgumentException("Qualidade \"$qualityLabel\" não disponível para este vídeo.")
                 } else {
-                    info.videoFormats.firstOrNull { it.qualityLabel == qualityLabel }
-                        ?: info.videoFormats.maxByOrNull { it.height }
+                    // Outras plataformas: o progressivo (já com áudio) na
+                    // altura pedida é o mais simples; senão o vídeo-only
+                    // naquela altura (mesclado com o melhor áudio).
+                    exact.firstOrNull { !it.videoOnly }
+                        ?: exact.firstOrNull()
+                        ?: fallback
                         ?: throw IllegalArgumentException("Qualidade \"$qualityLabel\" não disponível para este vídeo.")
                 }
-                val audio = if (video.videoOnly) {
-                    info.audioFormats.maxByOrNull { it.bitrateKbps }
+                val audio = if (video.videoOnly) bestAudioForMerge(info.audioFormats) else null
+                // v1.0.8: `-f` com IDs explícitos só quando o usuário
+                // escolheu a qualidade e a análise veio do yt-dlp (IDs reais
+                // do JSON). Caminho rápido: null → só o sorter `-S`.
+                val ytdlpFormat = if (explicitFormat) {
+                    video.formatId?.let { videoId ->
+                        when {
+                            !video.videoOnly -> videoId
+                            audio?.formatId != null -> "$videoId+${audio.formatId}"
+                            else -> "$videoId+ba"
+                        }
+                    }
                 } else {
                     null
                 }
-                ChosenStreams(video.url, audio?.url, video.videoOnly, null)
+                ChosenStreams(video.url, audio?.url, video.videoOnly, null, ytdlpFormat)
             }
             DownloadType.AUDIO -> {
                 val requestedKbps = qualityLabel.toIntOrNull() ?: 192
@@ -105,13 +135,30 @@ class RepositoryImpl(
             }
         }
 
+        /**
+         * Melhor áudio para mesclar num MP4: prefere AAC/M4A (audio/mp4) —
+         * cópia direta para MP4 sem re-encode, compatível com qualquer
+         * player — e só usa outro (Opus/WebM) se não houver M4A.
+         */
+        internal fun bestAudioForMerge(audios: List<com.universaldownloader.core.model.AudioFormat>) =
+            audios.filter { it.mimeType == "audio/mp4" }.maxByOrNull { it.bitrateKbps }
+                ?: audios.maxByOrNull { it.bitrateKbps }
+
         /** Streams escolhidos na criação do download (guardados no Room). */
         internal data class ChosenStreams(
             val videoUrl: String?,
             val audioUrl: String?,
             val videoOnly: Boolean,
-            val audioBitrateKbps: Int?
+            val audioBitrateKbps: Int?,
+            /** v1.0.8: IDs para `-f` do yt-dlp (null = caminho rápido, só `-S`). */
+            val ytdlpFormat: String? = null
         )
+
+        /** URL de HLS (.m3u8 / manifesto HLS do YouTube). */
+        internal fun isHlsUrl(url: String): Boolean {
+            val path = url.lowercase().substringBefore("?")
+            return path.contains(".m3u8") || path.contains("hls_playlist") || path.contains("/manifest/hls")
+        }
     }
 
     override suspend fun extract(url: String): ExtractionResult =
@@ -128,7 +175,8 @@ class RepositoryImpl(
         info: VideoInfo,
         type: DownloadType,
         qualityLabel: String,
-        outputDirUri: String?
+        outputDirUri: String?,
+        explicitFormat: Boolean
     ): String = withContext(Dispatchers.IO) {
         val id = UUID.randomUUID().toString()
         // Pasta escolhida pelo usuário (ou null = pasta padrão). Se o chamador
@@ -136,8 +184,11 @@ class RepositoryImpl(
         val effectiveOutputDir = outputDirUri
             ?: dataStore.data.map { prefs -> prefs[OUTPUT_DIR_KEY] }.first()
 
-        val (videoUrl, audioUrl, videoOnly, audioBitrate) =
-            chooseStreams(info, type, qualityLabel)
+        val chosen = chooseStreams(info, type, qualityLabel, explicitFormat)
+        val videoUrl = chosen.videoUrl
+        val audioUrl = chosen.audioUrl
+        val videoOnly = chosen.videoOnly
+        val audioBitrate = chosen.audioBitrateKbps
 
         val entity = DownloadEntity(
             id = id,
@@ -158,7 +209,8 @@ class RepositoryImpl(
             outputDirUri = effectiveOutputDir,
             videoOnly = videoOnly,
             audioBitrateKbps = audioBitrate,
-            durationSeconds = info.durationSeconds
+            durationSeconds = info.durationSeconds,
+            ytdlpFormat = chosen.ytdlpFormat
         )
         dao.insert(entity)
         enqueueWork(id, replace = false)
@@ -236,8 +288,12 @@ class RepositoryImpl(
     private fun workName(id: String) = "download-$id"
 
     private fun enqueueWork(id: String, replace: Boolean) {
+        // v1.0.5: trabalho EXPEDITED — começa na hora (antes podia esperar
+        // o agendador do sistema e ficar "parado em 0" até o app ser
+        // reaberto). Sem cota de expedited, roda como trabalho normal.
         val request = OneTimeWorkRequestBuilder<DownloadWorker>()
             .setInputData(workDataOf(DownloadWorker.KEY_DOWNLOAD_ID to id))
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .addTag("download")
             .build()
         WorkManager.getInstance(appContext).enqueueUniqueWork(

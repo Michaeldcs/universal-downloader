@@ -21,7 +21,13 @@ data class VideoFormat(
     val mimeType: String, // e.g. "video/mp4"
     val sizeBytes: Long?,
     val videoOnly: Boolean,
-    val fps: Int? = null
+    val fps: Int? = null,
+    /**
+     * v1.0.8: `format_id` do yt-dlp (ex.: "137", "http-2176", "hd") quando
+     * a análise veio do JSON do yt-dlp. Usado para `-f <ids>` quando o
+     * usuário escolhe a qualidade. Null nos extratores de fallback.
+     */
+    val formatId: String? = null
 )
 
 /** One downloadable audio-only stream. */
@@ -29,7 +35,9 @@ data class AudioFormat(
     val bitrateKbps: Int, // e.g. 128, 192, 320 (approx. from source; never claim above the source)
     val url: String,
     val mimeType: String, // e.g. "audio/mp4"
-    val sizeBytes: Long?
+    val sizeBytes: Long?,
+    /** v1.0.8: `format_id` do yt-dlp (ex.: "140"), null nos fallbacks. */
+    val formatId: String? = null
 )
 
 data class VideoInfo(

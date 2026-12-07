@@ -58,9 +58,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -208,7 +205,6 @@ fun GlassSurface(
     onClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
-    var surfaceOffset by remember { mutableStateOf(Offset.Zero) }
     var touchPos by remember { mutableStateOf<Offset?>(null) }
     var pressed by remember { mutableStateOf(false) }
     // Brilho que segue o dedo: entra rápido, some devagar ao soltar.
@@ -226,9 +222,6 @@ fun GlassSurface(
         ),
         label = "pressScale"
     )
-    val config = LocalConfiguration.current
-    val screenWidth = config.screenWidthDp.dp
-    val screenHeight = config.screenHeightDp.dp
     val interactionSource = remember { MutableInteractionSource() }
 
     Box(
@@ -240,7 +233,6 @@ fun GlassSurface(
                 scaleX = scale
                 scaleY = scale
             }
-            .onGloballyPositioned { surfaceOffset = it.positionInRoot() }
             // Observa o dedo SEM consumir os eventos: botões e campos
             // dentro da superfície continuam recebendo os toques.
             .pointerInput(Unit) {
@@ -297,15 +289,16 @@ fun GlassSurface(
             }
     ) {
         if (frosted) {
-            // Cópia desfocada do fundo ambiente, alinhada com a posição
-            // real da superfície na tela (vidro fosco).
+            // v1.0.6: o fundo fosco tem o tamanho DA SUPERFÍCIE
+            // (matchParentSize). Antes ele tinha o tamanho da TELA
+            // (screenWidth x screenHeight) e esticava a superfície até
+            // ocupar a tela inteira — na Home, o campo de link virava um
+            // cartão gigante e empurrava Vídeo/Áudio, qualidade, Baixar e
+            // pasta para fora da vista. O desfoque continua o mesmo, só
+            // desenhado no tamanho certo.
             Box(
                 modifier = Modifier
-                    .size(screenWidth, screenHeight)
-                    .graphicsLayer {
-                        translationX = -surfaceOffset.x
-                        translationY = -surfaceOffset.y
-                    }
+                    .matchParentSize()
                     .blur(26.dp)
             ) {
                 AmbientBackground(modifier = Modifier.fillMaxSize())
@@ -493,7 +486,9 @@ fun GlassChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    // v1.0.5: versão compacta para a tela inicial caber sem rolar.
+    compact: Boolean = false
 ) {
     Box(
         modifier = modifier
@@ -514,14 +509,17 @@ fun GlassChip(
                 indication = null,
                 onClick = onClick
             )
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(
+                horizontal = if (compact) 12.dp else 16.dp,
+                vertical = if (compact) 7.dp else 10.dp
+            ),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
             color = if (selected) Color(0xFF0A0D13) else Color.White.copy(alpha = 0.85f),
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            fontSize = 14.sp
+            fontSize = if (compact) 13.sp else 14.sp
         )
     }
 }
@@ -539,9 +537,11 @@ fun GlassSegmentedControl(
     options: List<SegmentOption>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    // v1.0.5: altura ajustável (a tela inicial usa uma versão compacta).
+    height: Dp = 56.dp
 ) {
-    BoxWithConstraints(modifier = modifier.height(56.dp)) {
+    BoxWithConstraints(modifier = modifier.height(height)) {
         val itemWidth = maxWidth / options.size
         val pillPos by animateFloatAsState(
             targetValue = selectedIndex.toFloat(),
@@ -557,7 +557,7 @@ fun GlassSegmentedControl(
         // Fundo da cápsula.
         GlassSurface(
             modifier = Modifier.fillMaxSize(),
-            shape = RoundedCornerShape(28.dp),
+            shape = RoundedCornerShape(height / 2),
             frosted = true,
             tint = Color.White.copy(alpha = 0.06f)
         ) {}
@@ -573,12 +573,12 @@ fun GlassSegmentedControl(
                     }
                 }
                 .width(itemWidth * 0.92f)
-                .height(48.dp)
+                .height(height - 8.dp)
                 .graphicsLayer {
                     scaleX = stretch
                     scaleY = 1f - 0.05f * (stretch - 1f) / 0.16f
                 }
-                .background(Color(0xFFF5F7FA), RoundedCornerShape(24.dp))
+                .background(Color(0xFFF5F7FA), RoundedCornerShape((height - 8.dp) / 2))
         )
         // Rótulos por cima da pílula.
         Row(modifier = Modifier.fillMaxSize()) {

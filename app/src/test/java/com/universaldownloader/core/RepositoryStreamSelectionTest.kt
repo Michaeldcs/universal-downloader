@@ -161,4 +161,76 @@ class RepositoryStreamSelectionTest {
         assertEquals(192, result.audioBitrateKbps)
         assertTrue(!result.videoOnly)
     }
+
+    // ------------------------------------------------ v1.0.5 ---
+
+    @Test
+    fun neverPicksBelowRequestedWhenSourceHasIt() {
+        val result = RepositoryImpl.chooseStreams(
+            info(
+                Platform.YOUTUBE,
+                listOf(
+                    videoFormat("720p", 720, videoOnly = true),
+                    videoFormat("1080p", 1080, videoOnly = true),
+                    videoFormat("2160p", 2160, videoOnly = true)
+                ),
+                listOf(audioFormat(128))
+            ),
+            DownloadType.VIDEO,
+            "1440p"
+        )
+        // 1440p não existe: usa a menor ACIMA (2160p), nunca 1080p/720p.
+        assertEquals("https://example.com/2160p-dash.mp4", result.videoUrl)
+    }
+
+    @Test
+    fun mergePrefersM4aAudioOverOpus() {
+        val opus = AudioFormat(bitrateKbps = 160, url = "https://example.com/opus.webm", mimeType = "audio/webm", sizeBytes = null)
+        val result = RepositoryImpl.chooseStreams(
+            info(
+                Platform.YOUTUBE,
+                listOf(videoFormat("1080p", 1080, videoOnly = true)),
+                listOf(audioFormat(128), opus)
+            ),
+            DownloadType.VIDEO,
+            "1080p"
+        )
+        assertEquals("https://example.com/audio-128.m4a", result.audioUrl)
+    }
+
+    @Test
+    fun facebookDashVideoOnlyGetsMergedWithAudio() {
+        val result = RepositoryImpl.chooseStreams(
+            info(
+                Platform.FACEBOOK,
+                listOf(videoFormat("1080p", 1080, videoOnly = true), videoFormat("720p", 720, videoOnly = true)),
+                listOf(audioFormat(96))
+            ),
+            DownloadType.VIDEO,
+            "1080p"
+        )
+        assertEquals("https://example.com/1080p-dash.mp4", result.videoUrl)
+        assertTrue(result.videoOnly)
+        assertEquals("https://example.com/audio-96.m4a", result.audioUrl)
+    }
+
+    // ------------------------------------------------ v1.0.8 ---
+
+    @Test
+    fun explicitChoiceBuildsYtDlpFormatIds() {
+        val video = videoFormat("1080p", 1080, videoOnly = true).copy(formatId = "137")
+        val audio = audioFormat(128).copy(formatId = "140")
+        val info = info(Platform.YOUTUBE, listOf(video), listOf(audio))
+        assertEquals("137+140", RepositoryImpl.chooseStreams(info, DownloadType.VIDEO, "1080p", explicitFormat = true).ytdlpFormat)
+        // Caminho rápido: nenhum -f.
+        assertEquals(null, RepositoryImpl.chooseStreams(info, DownloadType.VIDEO, "1080p").ytdlpFormat)
+    }
+
+    @Test
+    fun okHttpFallbackPrefersProgressiveOverHlsAtSameHeight() {
+        val hls = videoFormat("720p", 720, videoOnly = false).copy(url = "https://video.twimg.com/a/pl/720.m3u8")
+        val mp4 = videoFormat("720p", 720, videoOnly = false).copy(url = "https://video.twimg.com/a/vid/720.mp4")
+        val result = RepositoryImpl.chooseStreams(info(Platform.X, listOf(hls, mp4), emptyList()), DownloadType.VIDEO, "720p")
+        assertEquals("https://video.twimg.com/a/vid/720.mp4", result.videoUrl)
+    }
 }

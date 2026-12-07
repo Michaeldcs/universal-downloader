@@ -35,7 +35,9 @@ interface DownloadRepository {
         info: VideoInfo,
         type: DownloadType,
         qualityLabel: String,
-        outputDirUri: String?
+        outputDirUri: String?,
+        /** v1.0.8: true quando o usuário escolheu a qualidade (→ `-f <ids>`). */
+        explicitFormat: Boolean = false
     ): String
 
     suspend fun pauseDownload(id: String)

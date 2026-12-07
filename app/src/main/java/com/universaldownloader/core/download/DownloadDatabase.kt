@@ -40,12 +40,27 @@ data class DownloadEntity(
     val outputDirUri: String?,
     val videoOnly: Boolean,
     val audioBitrateKbps: Int?,
-    val durationSeconds: Long
+    val durationSeconds: Long,
+    /**
+     * v1.0.8: IDs de formato do yt-dlp para `-f` (ex.: "137+140"), só
+     * quando o usuário ESCOLHEU a qualidade na tela e a análise veio do
+     * yt-dlp. Null = caminho rápido (só o sorter `-S`, nenhum `-f`).
+     */
+    val ytdlpFormat: String? = null
 )
 
-@Database(entities = [DownloadEntity::class], version = 1, exportSchema = false)
+@Database(entities = [DownloadEntity::class], version = 2, exportSchema = false)
 abstract class DownloadDatabase : RoomDatabase() {
     abstract fun downloadDao(): DownloadDao
+
+    companion object {
+        /** v1.0.8: nova coluna `ytdlpFormat` (histórico existente preservado). */
+        val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE downloads ADD COLUMN ytdlpFormat TEXT")
+            }
+        }
+    }
 }
 
 /** Entidade -> modelo usado pela UI. */
@@ -72,7 +87,8 @@ fun DownloadItem.toEntity(
     outputDirUri: String?,
     videoOnly: Boolean,
     audioBitrateKbps: Int?,
-    durationSeconds: Long
+    durationSeconds: Long,
+    ytdlpFormat: String? = null
 ): DownloadEntity = DownloadEntity(
     id = id,
     title = title,
@@ -92,5 +108,6 @@ fun DownloadItem.toEntity(
     outputDirUri = outputDirUri,
     videoOnly = videoOnly,
     audioBitrateKbps = audioBitrateKbps,
-    durationSeconds = durationSeconds
+    durationSeconds = durationSeconds,
+    ytdlpFormat = ytdlpFormat
 )

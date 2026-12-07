@@ -4,6 +4,7 @@ import com.universaldownloader.core.extractors.YtDlpEngine
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -21,6 +22,23 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
 /**
+ * v1.0.8 — direção do estudo do Seal (relatório v2): este é o caminho
+ * PRIMÁRIO de download. aria2c VOLTOU a ser o padrão (`--downloader
+ * libaria2c.so --concurrent-fragments 8`), com fallback automático para
+ * o downloader nativo do yt-dlp se a tentativa com aria2c falhar; a
+ * qualidade vem do sorter `-S res:<H>,…` e o `-f` só aparece com IDs
+ * explícitos. O watchdog conta também o crescimento dos arquivos como
+ * progresso (o aria2c pode passar um tempo sem linhas "[download] XX%").
+ * As notas abaixo (v1.0.5/v1.0.3) são histórico.
+ *
+ * v1.0.5 — MUDANÇAS: (1) não usa mais o aria2c (o progresso dele não
+ * chegava ao app: barra parada em 0 e watchdog matando o download); usa o
+ * downloader nativo do yt-dlp com fragmentos paralelos e blocos de 10 MB;
+ * (2) seletor de formato que exige no mínimo min(pedida, 720p) antes de
+ * aceitar qualquer coisa menor; (3) watchdog com carência inicial e limite
+ * próprio para a fase de merge. O texto abaixo descreve a versão v1.0.3 e
+ * fica como histórico (as menções ao aria2c não valem mais).
+ *
  * Download pela rota do yt-dlp + aria2c — a receita do Seal 1.13.1
  * (`relatorio-seal-universal-downloader.md`), reimplementada aqui com
  * código próprio (nada copiado do Seal; a mecânica observada foi: o
@@ -77,7 +95,11 @@ class YtDlpDownloader(
         { request, processId, callback -> YoutubeDL.execute(request, processId, callback) },
     private val destroyBlock: (String) -> Boolean =
         { processId -> YoutubeDL.destroyProcessById(processId) },
-    private val stallTimeoutMs: Long = DEFAULT_STALL_TIMEOUT_MS
+    private val stallTimeoutMs: Long = DEFAULT_STALL_TIMEOUT_MS,
+    private val initialGraceMs: Long = maxOf(DEFAULT_INITIAL_GRACE_MS, stallTimeoutMs),
+    private val mergeTimeoutMs: Long = maxOf(DEFAULT_MERGE_TIMEOUT_MS, stallTimeoutMs),
+    /** v1.0.8: aria2c disponível (o init dele pode falhar sem derrubar o motor). */
+    private val aria2cAvailable: () -> Boolean = { YtDlpEngine.aria2cReady }
 ) {
 
     /**
@@ -93,10 +115,14 @@ class YtDlpDownloader(
         pageUrl: String,
         outputDir: File,
         height: Int?,
+        formatIds: String? = null,
+        onBytes: suspend (bytes: Long) -> Unit = {},
         onProgress: suspend (percent: Int) -> Unit
-    ): File {
-        val request = buildVideoRequest(pageUrl, outputFileTemplate(outputDir, VIDEO_PREFIX), height)
-        return executeDownload(request, outputDir, VIDEO_PREFIX, onProgress)
+    ): File = withDownloaderFallback(outputDir, VIDEO_PREFIX) { useAria2c ->
+        val request = buildVideoRequest(
+            pageUrl, outputFileTemplate(outputDir, VIDEO_PREFIX), height, formatIds, useAria2c
+        )
+        executeDownload(request, outputDir, VIDEO_PREFIX, onBytes, onProgress)
     }
 
     /**
@@ -110,10 +136,42 @@ class YtDlpDownloader(
         pageUrl: String,
         outputDir: File,
         bitrateKbps: Int,
+        onBytes: suspend (bytes: Long) -> Unit = {},
         onProgress: suspend (percent: Int) -> Unit
+    ): File = withDownloaderFallback(outputDir, AUDIO_PREFIX) { useAria2c ->
+        val request = buildAudioRequest(
+            pageUrl, outputFileTemplate(outputDir, AUDIO_PREFIX), bitrateKbps, useAria2c
+        )
+        executeDownload(request, outputDir, AUDIO_PREFIX, onBytes, onProgress)
+    }
+
+    /**
+     * v1.0.8 — aria2c como PADRÃO (como o Seal: `--downloader libaria2c.so
+     * --concurrent-fragments 8`). Se a tentativa com aria2c falhar (aria2c
+     * ausente/quebrado no aparelho, servidor que recusa multi-conexão…), os
+     * parciais são apagados e o MESMO pedido roda com o downloader nativo
+     * do yt-dlp — uma vez. Cancelamento (pausa) nunca é tratado como falha.
+     */
+    private suspend fun withDownloaderFallback(
+        outputDir: File,
+        prefix: String,
+        attempt: suspend (useAria2c: Boolean) -> File
     ): File {
-        val request = buildAudioRequest(pageUrl, outputFileTemplate(outputDir, AUDIO_PREFIX), bitrateKbps)
-        return executeDownload(request, outputDir, AUDIO_PREFIX, onProgress)
+        if (!aria2cAvailable()) return attempt(false)
+        return try {
+            attempt(true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: StallException) {
+            // Travamento é rede/servidor, não o aria2c: não repete a espera.
+            throw e
+        } catch (t: Throwable) {
+            coroutineContext.ensureActive()
+            if (engine.state.value !is YtDlpEngine.State.Ready) throw t
+            runCatching { Log.w(TAG, "yt-dlp + aria2c falhou; tentando o downloader nativo do yt-dlp.", t) }
+            cleanPartials(outputDir, prefix)
+            attempt(false)
+        }
     }
 
     /**
@@ -124,6 +182,7 @@ class YtDlpDownloader(
         request: YoutubeDLRequest,
         outputDir: File,
         prefix: String,
+        onBytes: suspend (bytes: Long) -> Unit,
         onProgress: suspend (percent: Int) -> Unit
     ): File = withContext(Dispatchers.IO) {
         if (engine.state.value !is YtDlpEngine.State.Ready) {
@@ -140,10 +199,35 @@ class YtDlpDownloader(
         }
 
         coroutineScope {
+            // v1.0.5 — o watchdog matava downloads SAUDÁVEIS:
+            // (a) antes do 1º progresso o yt-dlp ainda está abrindo o Python
+            //     e resolvendo a página (YouTube com desafio JS pode passar
+            //     de 30s) — agora a carência inicial é [initialGraceMs];
+            // (b) depois de 100% o FFmpeg está MESCLANDO e não imprime
+            //     progresso — com 30s de limite, um 1080p/4K grande era
+            //     morto no meio do merge. Agora, a partir de 99%, o limite
+            //     passa a ser [mergeTimeoutMs].
+            // v1.0.8: o crescimento dos arquivos no diretório de saída
+            // também conta como progresso — com o aria2c o yt-dlp pode
+            // passar um tempo sem imprimir "[download] XX%", mas os bytes
+            // continuam chegando. Os bytes também vão para a tela.
+            var lastDirBytes = -1L
             val watchdog = launch {
                 while (isActive) {
                     delay(WATCHDOG_CHECK_INTERVAL_MS)
-                    if (System.nanoTime() - lastProgressAtNanos.get() > stallTimeoutMs * 1_000_000L) {
+                    val dirBytes = producedBytes(outputDir, prefix)
+                    if (dirBytes > lastDirBytes) {
+                        if (lastDirBytes >= 0) lastProgressAtNanos.set(System.nanoTime())
+                        lastDirBytes = dirBytes
+                        if (dirBytes > 0) launch { runCatching { onBytes(dirBytes) } }
+                    }
+                    val percent = lastPercent.get()
+                    val limitMs = when {
+                        percent < 0L -> initialGraceMs
+                        percent >= 99L -> mergeTimeoutMs
+                        else -> stallTimeoutMs
+                    }
+                    if (System.nanoTime() - lastProgressAtNanos.get() > limitMs * 1_000_000L) {
                         stalled.set(true)
                         runCatching { destroyBlock(processId) }
                         break
@@ -151,6 +235,7 @@ class YtDlpDownloader(
                 }
             }
             try {
+                engine.withEngine {
                 executeBlock(request, processId) { progress, _, _ ->
                     lastProgressAtNanos.set(System.nanoTime())
                     if (progress >= 0f) {
@@ -165,6 +250,7 @@ class YtDlpDownloader(
                             launch { runCatching { onProgress(percent) } }
                         }
                     }
+                }
                 }
             } catch (e: YoutubeDL.CanceledException) {
                 // O processo foi destruído — ou pelo watchdog (stall) ou
@@ -187,14 +273,23 @@ class YtDlpDownloader(
             ?: throw IOException("yt-dlp terminou mas não produziu nenhum arquivo.")
     }
 
-    private fun stallError(): IOException = IOException(
+    /** Download travado (watchdog) — não dispara o fallback para o nativo. */
+    class StallException(message: String) : IOException(message)
+
+    private fun stallError(): IOException = StallException(
         "Download travado: o yt-dlp não enviou nenhum progresso em ${stallTimeoutMs / 1000}s. " +
             "Verifique a sua conexão e tente novamente."
     )
 
     companion object {
         /** ms sem progresso antes de abortar como travado (igual ao Downloader). */
-        const val DEFAULT_STALL_TIMEOUT_MS = 30_000L
+        const val DEFAULT_STALL_TIMEOUT_MS = 60_000L
+
+        /** Carência antes do 1º progresso (Python + extração da página). */
+        const val DEFAULT_INITIAL_GRACE_MS = 120_000L
+
+        /** Limite sem saída depois de 99% (merge/conversão do FFmpeg). */
+        const val DEFAULT_MERGE_TIMEOUT_MS = 15 * 60_000L
 
         private const val WATCHDOG_CHECK_INTERVAL_MS = 1_000L
         private const val VIDEO_PREFIX = "ytdlp_video"
@@ -204,66 +299,136 @@ class YtDlpDownloader(
         fun outputFileTemplate(outputDir: File, prefix: String): String =
             File(outputDir, "$prefix.%(ext)s").absolutePath
 
+        private const val TAG = "YtDlpDownloader"
+
         /**
-         * Requisição de VÍDEO (receita do Seal, adaptada):
-         * - `-f "bv[height<=H]+ba/b[height<=H]"`: melhor vídeo até H +
-         *   melhor áudio; se não houver streams separados, o melhor
-         *   combinado até H. Sem H, o melhor disponível.
-         * - `--merge-output-format mp4` + `--remux-video mp4`: saída
-         *   sempre MP4.
-         * - `--downloader libaria2c.so` + `--concurrent-fragments 8`:
-         *   download multi-conexão com retomada de fragmentos.
-         * - `--external-downloader-args "aria2c:--summary-interval=1"`:
-         *   progresso do aria2c a cada 1s (a biblioteca entende).
-         * - `-4`: IPv4 (o Seal força; evita falhas de IPv6 em redes
-         *   móveis). `--newline`: progresso linha a linha.
-         * - `--no-mtime`, `--restrict-filenames`: arquivos previsíveis.
-         * - `--socket-timeout 30`, `--no-playlist`: robustez.
+         * Sorter `-S` de VÍDEO (v1.0.8, mecanismo do Seal — relatório v2,
+         * §3.1) com a altura escolhida pelo usuário:
+         * `res:<H>,proto,vcodec:h264,ext,acodec:aac`.
+         * - `res:<H>` primeiro: a maior resolução ATÉ H (720/1080/1440/2160).
+         *   Vem antes do codec de propósito: no YouTube o H.264 só vai até
+         *   1080p — com o codec antes (ordem do Seal) um pedido de 4K
+         *   cairia para 1080p H.264. Assim 2160p sai em VP9/AV1 quando é o
+         *   que a fonte tem.
+         * - `proto`: na mesma altura, HTTPS progressivo antes de HLS (X).
+         * - `vcodec:h264,ext,acodec:aac`: na mesma altura, MP4 H.264/AAC,
+         *   que toca em qualquer aparelho.
+         * Sem altura: teto 2160 ([QualityPolicy.MAX_HEIGHT]).
          */
-        fun buildVideoRequest(pageUrl: String, outputTemplate: String, height: Int?): YoutubeDLRequest {
-            val format = if (height != null && height > 0) {
-                "bv[height<=$height]+ba/b[height<=$height]"
-            } else {
-                "bv+ba/b"
-            }
+        fun videoSorter(height: Int?): String {
+            val h = (height?.takeIf { it > 0 } ?: com.universaldownloader.core.model.QualityPolicy.MAX_HEIGHT)
+                .coerceAtMost(com.universaldownloader.core.model.QualityPolicy.MAX_HEIGHT)
+            return "res:$h,proto,vcodec:h264,ext,acodec:aac"
+        }
+
+        /**
+         * Requisição de VÍDEO (v1.0.8, receita do Seal — relatório v2, §2.2):
+         * - Qualidade pelo sorter `-S` ([videoSorter]).
+         * - `-f` SÓ com IDs explícitos ([formatIds], ex.: "137+140"), quando
+         *   o usuário escolheu a qualidade na tela; o `/bv*+ba/b` depois dos
+         *   IDs é a rede de segurança se o ID sumiu (o sorter decide). No
+         *   caminho rápido: NENHUM `-f` (o yt-dlp usa `bv*+ba/b` + sorter).
+         * - aria2c como padrão ([useAria2c]): `--downloader libaria2c.so
+         *   --concurrent-fragments 8` (a biblioteca acrescenta
+         *   `--external-downloader-args aria2c:--summary-interval=1`).
+         *   Sem aria2c: nativo com fragmentos paralelos e blocos de 10 MB.
+         * - HLS/DASH: quem baixa os fragmentos e mescla é o yt-dlp (com o
+         *   FFmpeg dele) — o app nunca toca no .m3u8 nesta rota.
+         * - `--merge-output-format mp4` + `--remux-video mp4`: saída MP4.
+         */
+        fun buildVideoRequest(
+            pageUrl: String,
+            outputTemplate: String,
+            height: Int?,
+            formatIds: String? = null,
+            useAria2c: Boolean = true
+        ): YoutubeDLRequest {
             return YoutubeDLRequest(pageUrl).apply {
-                addOption("-f", format)
+                formatIds?.trim()?.takeIf { it.isNotEmpty() }?.let { ids ->
+                    addOption("-f", "$ids/bv*+ba/b")
+                }
+                addOption("-S", videoSorter(height))
                 addOption("--merge-output-format", "mp4")
                 addOption("--remux-video", "mp4")
-                addOption("--downloader", "libaria2c.so")
-                addOption("--external-downloader-args", "aria2c:--summary-interval=1")
-                addOption("--concurrent-fragments", 8)
-                addOption("-4")
+                addDownloaderOptions(useAria2c)
+                addOption("-R", 5)
+                addOption("--fragment-retries", 10)
                 addOption("--newline")
                 addOption("--no-mtime")
                 addOption("--restrict-filenames")
-                addOption("--socket-timeout", 30)
                 addOption("--no-playlist")
                 addOption("-o", outputTemplate)
             }
         }
 
         /**
-         * Requisição de ÁUDIO (receita do Seal, adaptada): extrai o áudio
-         * e converte para MP3 no bitrate pedido. O yt-dlp nunca entrega
-         * acima do bitrate real da fonte.
+         * Requisição de ÁUDIO: extrai o áudio e converte para MP3 no
+         * bitrate pedido (128/192/320). O yt-dlp nunca entrega acima do
+         * bitrate real da fonte. Mesmo downloader do vídeo (aria2c padrão).
          */
-        fun buildAudioRequest(pageUrl: String, outputTemplate: String, bitrateKbps: Int): YoutubeDLRequest {
+        fun buildAudioRequest(
+            pageUrl: String,
+            outputTemplate: String,
+            bitrateKbps: Int,
+            useAria2c: Boolean = true
+        ): YoutubeDLRequest {
             return YoutubeDLRequest(pageUrl).apply {
                 addOption("-x")
                 addOption("--audio-format", "mp3")
                 addOption("--audio-quality", "${bitrateKbps}K")
-                addOption("--downloader", "libaria2c.so")
-                addOption("--external-downloader-args", "aria2c:--summary-interval=1")
-                addOption("--concurrent-fragments", 8)
-                addOption("-4")
+                addDownloaderOptions(useAria2c)
+                addOption("-R", 5)
                 addOption("--newline")
                 addOption("--no-mtime")
                 addOption("--restrict-filenames")
-                addOption("--socket-timeout", 30)
                 addOption("--no-playlist")
                 addOption("-o", outputTemplate)
             }
+        }
+
+        private fun YoutubeDLRequest.addDownloaderOptions(useAria2c: Boolean) {
+            if (useAria2c) {
+                addOption("--downloader", "libaria2c.so")
+                addOption("--concurrent-fragments", 8)
+            } else {
+                addOption("--concurrent-fragments", 4)
+                addOption("--http-chunk-size", "10M")
+            }
+        }
+
+        /**
+         * O arquivo de [width]×[height] atende o pedido [requested] (rótulo
+         * "<N>p")? Aceita quando qualquer uma vale:
+         * - lado MENOR ≥ 85% do pedido (rótulo pelo lado menor: 1920×1080
+         *   = 1080p; ultrawide 1920×804 = 804p no yt-dlp);
+         * - lado MAIOR entre 90% e 110% do pedido (rótulo pelo lado maior,
+         *   vídeo vertical: 720×1280 = "1280p" no yt-dlp/X);
+         * - lado MAIOR ≥ 4/3 do pedido (ultrawide rotulado "1080p" pela
+         *   NewPipe).
+         * Recusa entrega abaixo do pedido (640×360 para 720p, 1280×720
+         * para 1080p, 360×640 para 1280p).
+         */
+        fun qualityAcceptable(width: Int, height: Int, requested: Int): Boolean {
+            if (requested <= 0 || width <= 0 || height <= 0) return true
+            val short = minOf(width, height)
+            val long = maxOf(width, height)
+            val shortOk = short * 100 >= requested * 85
+            val longLabelOk = long * 100 >= requested * 90 && long * 100 <= requested * 110
+            val ultrawideOk = long * 3 >= requested * 4
+            return shortOk || longLabelOk || ultrawideOk
+        }
+
+        /** Bytes já gravados no diretório pelos arquivos com [prefix] (inclui .part). */
+        fun producedBytes(outputDir: File, prefix: String): Long =
+            outputDir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith(prefix) }
+                ?.sumOf { it.length() } ?: 0L
+
+        /** Apaga os parciais de uma tentativa (antes de tentar com outro downloader). */
+        fun cleanPartials(outputDir: File, prefix: String) {
+            outputDir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith(prefix) }
+                ?.forEach { runCatching { it.delete() } }
         }
 
         /**
@@ -274,7 +439,11 @@ class YtDlpDownloader(
          */
         fun findProducedFile(outputDir: File, prefix: String): File? {
             val files = outputDir.listFiles()
-                ?.filter { it.isFile && it.name.startsWith(prefix) && !it.name.endsWith(".part") }
+                ?.filter {
+                    it.isFile && it.name.startsWith(prefix) &&
+                        !it.name.endsWith(".part") && !it.name.endsWith(".aria2") &&
+                        !it.name.endsWith(".ytdl") && !it.name.contains(".part-Frag")
+                }
                 .orEmpty()
             return files.maxByOrNull { it.length() }?.takeIf { it.length() > 0 }
         }

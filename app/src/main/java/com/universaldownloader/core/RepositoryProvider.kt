@@ -78,15 +78,21 @@ object RepositoryProvider {
             appContext,
             DownloadDatabase::class.java,
             "universal-downloader.db"
-        ).build()
+        )
+            .addMigrations(DownloadDatabase.MIGRATION_1_2)
+            .build()
         val dao = database.downloadDao()
 
+        // v1.0.8 — yt-dlp PRIMEIRO para todas as plataformas (como o Seal:
+        // URL verbatim → yt-dlp → JSON como fonte de formatos). Os
+        // extratores próprios viram FALLBACK, na ordem: NewPipe (YouTube),
+        // Vimeo, direto social (X/Pinterest/Facebook) e link direto.
         val registry = ExtractorRegistryImpl(
             listOf(
+                SocialExtractor(appContext, httpClient),
                 YouTubeExtractor(),
                 VimeoExtractor(httpClient),
                 DirectSocialExtractor(httpClient),
-                SocialExtractor(appContext, httpClient),
                 DirectExtractor(httpClient)
             )
         )

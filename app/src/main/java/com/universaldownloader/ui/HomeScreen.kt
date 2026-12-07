@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.horizontalScroll
@@ -158,37 +159,36 @@ fun HomeScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         containerColor = Color.Transparent
     ) { padding ->
+        // v1.0.5 — TELA EM UMA SÓ VISTA. Antes tudo ficava numa coluna
+        // rolável com espaçamentos grandes (cabeçalho de 2 linhas, campo,
+        // segmento de 56dp, qualidade em 2 linhas, cartão de análise ENTRE
+        // o botão e a pasta) e era preciso rolar para achar "Baixar".
+        // Agora o topo é FIXO e compacto — campo de link, Vídeo/Áudio,
+        // qualidades, Baixar e pasta de saída sempre visíveis — e só a
+        // parte de baixo (análise, progresso e histórico) rola.
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
                 .padding(padding)
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Cabeçalho — tipografia leve, sem neon.
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            // Cabeçalho de uma linha + estado do extrator (discreto).
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
                     text = "Universal Downloader",
-                    style = MaterialTheme.typography.headlineMedium,
+                    style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary
+                    color = TextPrimary,
+                    modifier = Modifier.weight(1f)
                 )
-                Text(
-                    text = "Baixe vídeos e extraia apenas o áudio",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TextSecondary
-                )
+                ExtractorStatusBadge(state = extractorState)
             }
 
-            // Estado da preparação do extrator yt-dlp: "Preparando…" enquanto
-            // inicializa; se o yt-dlp falhar, o motor é desabilitado e a
-            // tela mostra no máximo um aviso discreto de uma linha — NUNCA
-            // um banner vermelho persistente com "Tentar de novo" (o app
-            // segue pelos caminhos diretos + NewPipe).
-            ExtractorStatusRow(state = extractorState)
-
-            // Banner de link detectado no clipboard
+            // Link detectado no clipboard — uma linha só.
             uiState.clipboardSuggestion?.let { link ->
                 ClipboardBanner(
                     link = link,
@@ -197,10 +197,10 @@ fun HomeScreen(
                 )
             }
 
-            // Campo de link em vidro fosco.
+            // Campo de link em vidro fosco (altura padrão de 1 linha).
             GlassSurface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(18.dp),
                 frosted = true,
                 tint = Color.White.copy(alpha = 0.07f)
             ) {
@@ -208,7 +208,8 @@ fun HomeScreen(
                     value = uiState.urlInput,
                     onValueChange = { viewModel.onUrlChange(it) },
                     modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("Cole o link aqui…", color = TextSecondary) },
+                    placeholder = { Text("Cole o link aqui…", color = TextSecondary, fontSize = 15.sp) },
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp),
                     leadingIcon = {
                         Icon(
                             Icons.Default.Link,
@@ -225,6 +226,14 @@ fun HomeScreen(
                                     tint = Color.White.copy(alpha = 0.7f)
                                 )
                             }
+                        } else {
+                            IconButton(onClick = { pasteFromClipboard(context)?.let { viewModel.onUrlChange(it) } }) {
+                                Icon(
+                                    Icons.Default.ContentPaste,
+                                    contentDescription = "Colar link",
+                                    tint = Color.White.copy(alpha = 0.7f)
+                                )
+                            }
                         }
                     },
                     singleLine = true,
@@ -234,7 +243,7 @@ fun HomeScreen(
                     keyboardActions = androidx.compose.foundation.text.KeyboardActions(
                         onDone = { viewModel.analyze() }
                     ),
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(18.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedContainerColor = Color.Transparent,
                         unfocusedContainerColor = Color.Transparent,
@@ -247,7 +256,7 @@ fun HomeScreen(
                 )
             }
 
-            // VÍDEO / ÁUDIO — controle segmentado com pílula única.
+            // VÍDEO / ÁUDIO — controle segmentado compacto (pílula única).
             GlassSegmentedControl(
                 options = listOf(
                     SegmentOption("Vídeo", Icons.Default.VideoLibrary),
@@ -259,20 +268,29 @@ fun HomeScreen(
                         if (it == 0) DownloadType.VIDEO else DownloadType.AUDIO
                     )
                 },
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth(),
+                height = 46.dp
             )
 
-            // Qualidades (só as que a fonte realmente tem)
+            // Qualidades numa linha só (só as que a fonte realmente tem).
             QualitySection(
                 uiState = uiState,
                 info = readyInfo,
+                analyzing = uiState.analysis is AnalysisState.Analyzing,
                 onSelectVideoQuality = { viewModel.selectVideoQuality(it) },
                 onSelectAudioBitrate = { viewModel.selectAudioBitrate(it) }
             )
 
-            // Botão BAIXAR: pílula branca. Analisa o link se ainda não foi analisado.
+            // Botão BAIXAR: pílula branca. Um toque: analisa (se preciso) e baixa.
             val analyzing = uiState.analysis is AnalysisState.Analyzing
             val urlBlank = uiState.urlInput.isBlank()
+            val buttonText = when {
+                analyzing -> "Analisando…"
+                readyInfo != null && uiState.selectedType == DownloadType.VIDEO ->
+                    "Baixar • ${qualityDisplayName(uiState.selectedVideoQuality)}"
+                readyInfo != null -> "Baixar • MP3 ${uiState.selectedAudioBitrate} kbps"
+                else -> "Baixar"
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -280,90 +298,88 @@ fun HomeScreen(
                 contentAlignment = Alignment.Center
             ) {
                 PillButton(
-                    text = if (analyzing) "Analisando…" else "Baixar",
+                    text = buttonText,
                     icon = if (analyzing) null else Icons.Default.Download,
                     enabled = !urlBlank && !analyzing,
-                    onClick = {
-                        if (uiState.analysis is AnalysisState.Ready) {
-                            viewModel.startDownload()
-                        } else {
-                            viewModel.analyze()
-                        }
-                    },
+                    onClick = { viewModel.onDownloadClicked() },
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (analyzing) {
                     CircularProgressIndicator(
                         color = Color(0xFF0A0D13),
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 20.dp)
+                            .size(18.dp),
                         strokeWidth = 2.5.dp
                     )
                 }
             }
 
-            // Estado da análise
-            when (val analysis = uiState.analysis) {
-                is AnalysisState.Analyzing -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CircularProgressIndicator(
-                            color = AccentSoft,
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp
-                        )
-                        Text(
-                            text = "Analisando link…",
-                            color = TextSecondary,
-                            modifier = Modifier.padding(start = 8.dp)
-                        )
-                    }
-                }
-                is AnalysisState.Ready -> VideoPreviewCard(info = analysis.info)
-                is AnalysisState.Error -> ErrorCard(
-                    message = analysis.message,
-                    needsLogin = analysis.needsLogin,
-                    canRetry = analysis.canRetry,
-                    onRetry = { viewModel.retryAnalysis() },
-                    onNavigateToAccounts = onNavigateToAccounts
-                )
-                is AnalysisState.Idle -> Unit
-            }
-
-            // Pasta de saída
+            // Pasta de saída — uma linha compacta, sempre visível.
             OutputDirRow(
                 outputDirUri = outputDirUri,
                 onPick = { pickOutputDir.launch(null) },
                 onReset = { scope.launch { repository.setOutputDir(null) } }
             )
 
-            // Downloads em andamento
-            val active = downloads.filter {
-                it.status == DownloadStatus.DOWNLOADING ||
-                    it.status == DownloadStatus.QUEUED ||
-                    it.status == DownloadStatus.PAUSED
-            }
-            if (active.isNotEmpty()) {
-                Text(
-                    text = "Baixando agora",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary
-                )
-                active.forEach { item ->
-                    DownloadRow(item = item, viewModel = viewModel, showProgress = true)
+            // Parte de baixo ROLÁVEL: análise, downloads ativos e histórico.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                when (val analysis = uiState.analysis) {
+                    is AnalysisState.Ready -> VideoPreviewCard(info = analysis.info)
+                    is AnalysisState.Error -> ErrorCard(
+                        message = analysis.message,
+                        needsLogin = analysis.needsLogin,
+                        canRetry = analysis.canRetry,
+                        onRetry = { viewModel.retryAnalysis() },
+                        onNavigateToAccounts = onNavigateToAccounts
+                    )
+                    else -> Unit
                 }
-            }
 
-            // Downloads recentes
-            RecentDownloadsSection(downloads = downloads, viewModel = viewModel)
+                // Downloads em andamento
+                val active = downloads.filter {
+                    it.status == DownloadStatus.DOWNLOADING ||
+                        it.status == DownloadStatus.QUEUED ||
+                        it.status == DownloadStatus.PAUSED
+                }
+                if (active.isNotEmpty()) {
+                    Text(
+                        text = "Baixando agora",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary
+                    )
+                    active.forEach { item ->
+                        DownloadRow(item = item, viewModel = viewModel, showProgress = true)
+                    }
+                }
+
+                // Downloads recentes (sem repetir os que estão em andamento)
+                RecentDownloadsSection(
+                    downloads = downloads.filter { it !in active },
+                    viewModel = viewModel
+                )
+            }
         }
     }
 }
 
-/** Banner "Link detectado na área de transferência" com Usar / Descartar. */
+/** Lê um link da área de transferência (botão "Colar" do campo). */
+private fun pasteFromClipboard(context: Context): String? = runCatching {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+    clipboard.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+        ?.let { text -> Regex("https?://\\S+").find(text)?.value ?: text }
+        ?.takeIf { it.isNotBlank() }
+}.getOrNull()
+
+/** Banner compacto (uma linha) "Link copiado" com Usar / fechar. */
 @Composable
 private fun ClipboardBanner(
     link: String,
@@ -372,97 +388,132 @@ private fun ClipboardBanner(
 ) {
     GlassSurface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         frosted = false,
         tint = AccentSoft.copy(alpha = 0.10f)
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.ContentPaste, contentDescription = null, tint = AccentSoft)
-                Text(
-                    text = "Link detectado na área de transferência",
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary,
-                    modifier = Modifier.padding(start = 8.dp)
-                )
-            }
+            Icon(
+                Icons.Default.ContentPaste,
+                contentDescription = null,
+                tint = AccentSoft,
+                modifier = Modifier.size(18.dp)
+            )
             Text(
                 text = link,
                 color = TextSecondary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PillButton(text = "Usar", onClick = onUse, small = true)
-                TextButton(onClick = onDismiss) {
-                    Text("Descartar", color = TextPrimary)
-                }
+            TextButton(onClick = onUse) { Text("Usar", color = TextPrimary, fontWeight = FontWeight.SemiBold) }
+            IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = "Descartar",
+                    tint = Color.White.copy(alpha = 0.7f),
+                    modifier = Modifier.size(18.dp)
+                )
             }
         }
     }
 }
 
-/** Chips de qualidade — nunca acima do que a fonte oferece. */
+/** Chips de qualidade numa única linha — nunca acima do que a fonte oferece. */
 @Composable
 private fun QualitySection(
     uiState: UiState,
     info: VideoInfo?,
+    analyzing: Boolean,
     onSelectVideoQuality: (String) -> Unit,
     onSelectAudioBitrate: (String) -> Unit
 ) {
-    if (info == null) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(36.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
         Text(
-            text = "Cole um link acima para ver as qualidades disponíveis.",
-            color = TextSecondary,
-            fontSize = 13.sp
-        )
-        return
-    }
-    if (uiState.selectedType == DownloadType.VIDEO) {
-        Text(
-            text = "Qualidade de vídeo",
+            text = "Qualidade",
             fontWeight = FontWeight.SemiBold,
-            color = TextPrimary
+            color = TextPrimary,
+            fontSize = 14.sp
         )
-        val qualities = info.videoFormats
-            .map { it.qualityLabel }
-            .distinct()
-            .sortedByDescending { qualityHeight(it) }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            qualities.forEach { quality ->
-                GlassChip(
-                    label = qualityDisplayName(quality),
-                    selected = uiState.selectedVideoQuality == quality,
-                    onClick = { onSelectVideoQuality(quality) }
+        if (info == null) {
+            if (analyzing) {
+                Text(
+                    text = "Buscando qualidades…",
+                    color = TextSecondary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+            } else Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                // v1.0.6: dá para escolher a qualidade ANTES de colar o
+                // link — antes só aparecia um texto ("720p • 1080p…") e os
+                // chips só existiam depois da análise. A análise mantém a
+                // escolha quando a fonte tem; senão usa a maior disponível
+                // até a escolha.
+                if (uiState.selectedType == DownloadType.VIDEO) {
+                    listOf("720p", "1080p", "1440p", "2160p").forEach { quality ->
+                        GlassChip(
+                            label = qualityDisplayName(quality),
+                            selected = uiState.selectedVideoQuality == quality,
+                            onClick = { onSelectVideoQuality(quality) },
+                            compact = true
+                        )
+                    }
+                } else {
+                    listOf("128", "192", "320").forEach { kbps ->
+                        GlassChip(
+                            label = "$kbps kbps",
+                            selected = uiState.selectedAudioBitrate == kbps,
+                            onClick = { onSelectAudioBitrate(kbps) },
+                            compact = true
+                        )
+                    }
+                }
             }
-        }
-    } else {
-        Text(
-            text = "Qualidade de áudio",
-            fontWeight = FontWeight.SemiBold,
-            color = TextPrimary
-        )
-        Row(
+        } else Row(
             modifier = Modifier
-                .fillMaxWidth()
+                .weight(1f)
                 .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            availableAudioBitrates(info).forEach { kbps ->
-                GlassChip(
-                    label = "$kbps kbps",
-                    selected = uiState.selectedAudioBitrate == kbps.toString(),
-                    onClick = { onSelectAudioBitrate(kbps.toString()) }
-                )
+            if (uiState.selectedType == DownloadType.VIDEO) {
+                info.videoFormats
+                    .map { it.qualityLabel }
+                    .distinct()
+                    .sortedByDescending { qualityHeight(it) }
+                    .forEach { quality ->
+                        GlassChip(
+                            label = qualityDisplayName(quality),
+                            selected = uiState.selectedVideoQuality == quality,
+                            onClick = { onSelectVideoQuality(quality) },
+                            compact = true
+                        )
+                    }
+            } else {
+                availableAudioBitrates(info).sortedDescending().forEach { kbps ->
+                    GlassChip(
+                        label = "$kbps kbps",
+                        selected = uiState.selectedAudioBitrate == kbps.toString(),
+                        onClick = { onSelectAudioBitrate(kbps.toString()) },
+                        compact = true
+                    )
+                }
             }
         }
     }
@@ -560,48 +611,39 @@ private fun ErrorCard(
     }
 }
 
-/** Estado da preparação do extrator yt-dlp, visível na abertura do app.
- *
- * - Inicializando: "Preparando…" (só na primeira abertura, alguns segundos).
- * - Desabilitado: uma linha discreta — o yt-dlp não funciona neste
- *   aparelho e o app segue no modo direto (Facebook/X/Pinterest direto +
- *   YouTube via NewPipe). Sem cartão vermelho, sem botão "Tentar de novo":
- *   a falha do extrator não pode bloquear a tela.
+/**
+ * Estado do extrator yt-dlp como um selo pequeno ao lado do título
+ * (v1.0.5: antes era uma linha inteira que empurrava o resto da tela).
+ * - Inicializando: giro + "Preparando".
+ * - Desabilitado: "Modo direto" (o app segue pelos caminhos diretos).
  * - Pronto / nunca iniciado: nada.
  */
 @Composable
-private fun ExtractorStatusRow(state: YtDlpEngine.State) {
+private fun ExtractorStatusBadge(state: YtDlpEngine.State) {
     when (state) {
         is YtDlpEngine.State.Initializing -> {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(
                     color = AccentSoft,
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(14.dp),
                     strokeWidth = 2.dp
                 )
                 Text(
-                    text = "Preparando extrator… Na primeira vez pode levar alguns segundos.",
+                    text = "Preparando",
                     color = TextSecondary,
-                    modifier = Modifier.padding(start = 8.dp)
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(start = 6.dp)
                 )
             }
         }
         is YtDlpEngine.State.Disabled -> {
-            Text(
-                text = "Modo direto ativo — yt-dlp indisponível neste aparelho.",
-                color = TextSecondary,
-                fontSize = 13.sp,
-                modifier = Modifier.fillMaxWidth()
-            )
+            Text(text = "Modo direto", color = TextSecondary, fontSize = 12.sp)
         }
         else -> Unit
     }
 }
 
-/** Pasta de saída atual + escolha de outra pasta via SAF. */
+/** Pasta de saída atual (uma linha compacta) + escolha de outra pasta via SAF. */
 @Composable
 private fun OutputDirRow(
     outputDirUri: String?,
@@ -613,33 +655,38 @@ private fun OutputDirRow(
         runCatching {
             DocumentFile.fromTreeUri(context, Uri.parse(uriString))?.name
         }.getOrNull() ?: uriString
-    } ?: "Padrão: Download/UniversalDownloader"
+    } ?: "Download/UniversalDownloader"
     GlassSurface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         frosted = false,
         tint = Color.White.copy(alpha = 0.06f)
     ) {
         Row(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = AccentSoft)
-            Column(modifier = Modifier.weight(1f)) {
-                Text(text = "Pasta de saída", fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                Text(
-                    text = label,
-                    color = TextSecondary,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            Icon(
+                Icons.Default.FolderOpen,
+                contentDescription = null,
+                tint = AccentSoft,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = "Salvar em: $label",
+                color = TextSecondary,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
             if (outputDirUri != null) {
-                TextButton(onClick = onReset) { Text("Padrão", color = TextPrimary) }
+                TextButton(onClick = onReset) { Text("Padrão", color = TextPrimary, fontSize = 13.sp) }
             }
-            PillButton(text = "Alterar", onClick = onPick, small = true)
+            TextButton(onClick = onPick) {
+                Text("Alterar", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            }
         }
     }
 }
@@ -778,7 +825,9 @@ private fun DownloadRow(
                 }
             }
             if (active || showProgress) {
-                val unknownTotal = item.totalBytes <= 0
+                // v1.0.5: sem total (rota do yt-dlp) mas com % conhecido,
+                // mostra a barra com o % — antes ficava "0 B baixados".
+                val unknownTotal = item.totalBytes <= 0 && item.progress <= 0
                 if (unknownTotal && item.status == DownloadStatus.DOWNLOADING) {
                     // Sem Content-Length não há %: barra indeterminada e
                     // bytes baixados, nunca "0% baixado" parado.
@@ -870,17 +919,24 @@ private fun openDownloadedFile(context: Context, item: DownloadItem) {
         Toast.makeText(context, "Arquivo não encontrado.", Toast.LENGTH_SHORT).show()
         return
     }
-    val file = File(path)
-    if (!file.exists()) {
-        Toast.makeText(context, "Arquivo não encontrado no aparelho.", Toast.LENGTH_SHORT).show()
-        return
-    }
     val mime = if (item.type == DownloadType.VIDEO) "video/*" else "audio/*"
-    val uri = try {
-        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-    } catch (_: IllegalArgumentException) {
-        Toast.makeText(context, "Não foi possível abrir o arquivo.", Toast.LENGTH_SHORT).show()
-        return
+    // v1.0.5: o arquivo salvo é uma URI content:// (MediaStore/SAF) — antes
+    // era tratado como caminho de arquivo e o "Abrir" sempre dizia
+    // "Arquivo não encontrado".
+    val uri = if (path.startsWith("content://")) {
+        Uri.parse(path)
+    } else {
+        val file = File(path)
+        if (!file.exists()) {
+            Toast.makeText(context, "Arquivo não encontrado no aparelho.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        } catch (_: IllegalArgumentException) {
+            Toast.makeText(context, "Não foi possível abrir o arquivo.", Toast.LENGTH_SHORT).show()
+            return
+        }
     }
     val intent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, mime)
@@ -910,12 +966,14 @@ private fun qualityDisplayName(label: String): String = when (label) {
     "1080p" -> "1080p Full HD"
     "1440p" -> "1440p QHD"
     "2160p" -> "2160p 4K"
+    "4320p" -> "4320p 8K"
+    "HD" -> "HD (melhor)"
     else -> label
 }
 
 private fun statusText(item: DownloadItem): String = when (item.status) {
     DownloadStatus.QUEUED -> "Na fila"
-    DownloadStatus.DOWNLOADING -> if (item.totalBytes <= 0) {
+    DownloadStatus.DOWNLOADING -> if (item.totalBytes <= 0 && item.progress <= 0) {
         // Sem Content-Length não há %: mostra os bytes que já chegaram.
         if (item.downloadedBytes > 0) "Baixando • ${formatBytes(item.downloadedBytes)} baixados"
         else "Baixando…"

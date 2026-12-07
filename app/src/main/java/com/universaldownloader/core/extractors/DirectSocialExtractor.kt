@@ -1,6 +1,7 @@
 package com.universaldownloader.core.extractors
 
 import com.universaldownloader.core.VideoExtractor
+import com.universaldownloader.core.model.AudioFormat
 import com.universaldownloader.core.model.ExtractionResult
 import com.universaldownloader.core.model.Platform
 import com.universaldownloader.core.model.VideoFormat
@@ -197,52 +198,101 @@ class DirectSocialExtractor(private val client: OkHttpClient) : VideoExtractor {
 
     // ---------------------------------------------------------- Facebook ---
 
+    /**
+     * v1.0.5 — Facebook reescrito. O que impedia QUALQUER link de baixar:
+     * 1. Pedido com User-Agent de CELULAR: o Facebook manda para o
+     *    m.facebook.com, cuja página não tem as chaves de vídeo; e sem os
+     *    cabeçalhos de navegação (Accept/Sec-Fetch-*) ele responde 400 ou
+     *    página vazia. Agora: User-Agent de Chrome desktop + cabeçalhos de
+     *    navegação completos ([facebookHeaders]).
+     * 2. As chaves mudaram: hoje o vídeo vem em `browser_native_hd_url` /
+     *    `browser_native_sd_url`, em `progressive_urls` e no manifesto DASH
+     *    (`manifest_xml`/`dash_manifest`, com 720p/1080p separados). Só
+     *    `playable_url` (formato antigo) era procurado.
+     * 3. Quando não achava nada, devolvia "precisa de login" com
+     *    canFallback=false — o yt-dlp NUNCA era tentado. Agora a falha deixa
+     *    o yt-dlp tentar (canFallback=true).
+     * 4. Links facebook.com/share/... às vezes caem na página de login com
+     *    `?next=<url real>`: a URL real é recuperada do `next`.
+     */
     private fun extractFacebook(url: String): ExtractionResult {
-        val page = fetchPage(url)
+        val target = normalizeFacebookUrl(url)
+        val page = fetchPage(target, headers = facebookHeaders())
             ?: return ExtractionResult.Failure(
                 "Não foi possível acessar o Facebook. " +
                     "Verifique a sua conexão e tente novamente.",
                 platform = Platform.FACEBOOK,
-                canFallback = true
+                canFallback = true,
+                canRetry = true
             )
-        if (page.code !in 200..299) {
+        // Caiu no login com ?next=<post>: tenta a URL real direto.
+        val nextUrl = facebookLoginNext(page.finalUrl)
+        val effective = if (nextUrl != null && nextUrl != target) {
+            fetchPage(normalizeFacebookUrl(nextUrl), headers = facebookHeaders()) ?: page
+        } else {
+            page
+        }
+        if (effective.code !in 200..299) {
             return ExtractionResult.Failure(
-                "O Facebook respondeu com erro HTTP ${page.code} ao abrir este vídeo.",
+                "O Facebook respondeu com erro HTTP ${effective.code} ao abrir este vídeo.",
                 platform = Platform.FACEBOOK,
-                canFallback = true
+                canFallback = true,
+                canRetry = true
             )
         }
-        val body = page.body ?: ""
-        val data = parseFacebookHtml(body)
-        if (data == null || page.finalUrl.contains("/login")) {
+        var body = effective.body ?: ""
+        var finalUrl = effective.finalUrl
+        var data = parseFacebookHtml(body, facebookVideoId(finalUrl) ?: facebookVideoId(target))
+        // Página intermediária (ex.: /share/ sem redirecionar): segue o
+        // og:url / canonical, que aponta para o post real.
+        if (data == null) {
+            val canonical = metaContent(body, "og:url") ?: canonicalLink(body)
+            if (canonical != null && canonical != finalUrl && isFacebookUrl(canonical)) {
+                fetchPage(normalizeFacebookUrl(canonical), headers = facebookHeaders())
+                    ?.takeIf { it.code in 200..299 }
+                    ?.let { second ->
+                        body = second.body ?: ""
+                        finalUrl = second.finalUrl
+                        data = parseFacebookHtml(body, facebookVideoId(finalUrl) ?: facebookVideoId(canonical))
+                    }
+            }
+        }
+        val parsed = data
+        if (parsed == null) {
+            val onLogin = finalUrl.contains("/login") || finalUrl.contains("checkpoint")
             return ExtractionResult.Failure(
-                "Este conteúdo pode exigir que você conecte sua conta para continuar.",
-                needsLogin = true,
+                if (onLogin) {
+                    "O Facebook pediu login para mostrar este vídeo. Ele pode ser privado " +
+                        "ou de um grupo fechado — conecte sua conta e tente de novo."
+                } else {
+                    "Não encontrei o vídeo nesta página do Facebook. Confira se o link é de " +
+                        "um vídeo/reel público e tente novamente."
+                },
+                needsLogin = onLogin,
                 platform = Platform.FACEBOOK,
-                canFallback = false
+                // O yt-dlp ainda pode conseguir: nunca é falha definitiva aqui.
+                canFallback = true,
+                canRetry = true
             )
         }
         return ExtractionResult.Success(
             VideoInfo(
-                url = page.finalUrl,
-                title = data.title ?: "Vídeo do Facebook",
+                url = finalUrl.takeIf { isFacebookUrl(it) && !it.contains("/login") } ?: target,
+                title = parsed.title ?: "Vídeo do Facebook",
                 author = "",
-                durationSeconds = 0, // desconhecida sem baixar o arquivo
-                thumbnailUrl = data.thumbnailUrl,
+                durationSeconds = parsed.durationSeconds,
+                thumbnailUrl = parsed.thumbnailUrl,
                 platform = Platform.FACEBOOK,
-                videoFormats = listOf(
-                    VideoFormat(
-                        qualityLabel = "Original",
-                        height = 0, // altura real desconhecida (só com probe do arquivo)
-                        url = data.videoUrl,
-                        mimeType = "video/mp4",
-                        sizeBytes = null,
-                        videoOnly = false
-                    )
-                ),
-                audioFormats = emptyList()
+                videoFormats = parsed.formats,
+                audioFormats = parsed.audioFormats
             )
         )
+    }
+
+    private fun isFacebookUrl(url: String): Boolean {
+        val host = runCatching { URL(url).host.lowercase() }.getOrNull() ?: return false
+        return host == "facebook.com" || host.endsWith(".facebook.com") ||
+            host == "fb.watch" || host.endsWith(".fb.watch")
     }
 
     // ------------------------------------------------------------- Rede ---
@@ -263,12 +313,14 @@ class DirectSocialExtractor(private val client: OkHttpClient) : VideoExtractor {
      * o HTTP não-2xx vem no [PageFetch.code] para a mensagem ser honesta.
      * O corpo é lido até [maxBytes] (a página do Facebook é grande).
      */
-    private fun fetchPage(url: String, maxBytes: Long = MAX_HTML_BYTES): PageFetch? {
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", USER_AGENT)
-            .get()
-            .build()
+    private fun fetchPage(
+        url: String,
+        maxBytes: Long = MAX_HTML_BYTES,
+        headers: Map<String, String> = mapOf("User-Agent" to USER_AGENT)
+    ): PageFetch? {
+        val builder = Request.Builder().url(url).get()
+        for ((name, value) in headers) builder.header(name, value)
+        val request = builder.build()
         return try {
             client.newCall(request).execute().use { response ->
                 // Lê no MÁXIMO maxBytes sem lançar EOFException: o
@@ -298,10 +350,16 @@ class DirectSocialExtractor(private val client: OkHttpClient) : VideoExtractor {
 
     companion object {
         private const val SYNDICATION_URL = "https://cdn.syndication.twimg.com/tweet?id="
+        /** Chrome desktop — o Facebook só entrega o JSON do vídeo na versão desktop. */
+        internal const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
-        private const val MAX_HTML_BYTES = 4L * 1024 * 1024 // 4 MB bastam p/ og tags e playable_url
+        // v1.0.5: a página de vídeo do Facebook passa de 4 MB (o JSON do
+        // vídeo pode vir depois do corte) — teto maior só para o Facebook.
+        private const val MAX_HTML_BYTES = 8L * 1024 * 1024
         private const val MAX_JSON_BYTES = 1L * 1024 * 1024 // o JSON de syndication é pequeno
 
         // -------------------------------------------- parsing puro (testável) ---
@@ -431,7 +489,45 @@ class DirectSocialExtractor(private val client: OkHttpClient) : VideoExtractor {
                     thumbnailUrl = data.thumbnailUrl ?: ogImage
                 )
             }
+            // 5) v1.0.7 — varredura direta por arquivo de vídeo do CDN.
+            parsePinterestDirectVideoUrls(html)?.let { data ->
+                return data.copy(
+                    title = data.title ?: title,
+                    thumbnailUrl = data.thumbnailUrl ?: ogImage
+                )
+            }
             return null
+        }
+
+        /**
+         * Último recurso: varredura direta por URLs de arquivo de vídeo do
+         * CDN do Pinterest (`v.pinimg.com` / `i.pinimg.com/videos`) no HTML
+         * — quando a página não traz mais os JSONs `videoList`/`video_list`
+         * (o Pinterest muda o formato com frequência). Pega o MP4 de maior
+         * altura declarada na URL (`/720p/`, `/1280x720/`).
+         */
+        internal fun parsePinterestDirectVideoUrls(html: String): PinterestData? {
+            val flat = html.replace("\\/", "/")
+            val regex = Regex("https://(?:v\\d*|i)\\.pinimg\\.com/[^\"'\\s\\\\]+\\.mp4")
+            var best: PinterestData? = null
+            for (match in regex.findAll(flat)) {
+                val videoUrl = match.value
+                val height = Regex("/(\\d+)p/").find(videoUrl)
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?: Regex("/(\\d+)x(\\d+)/").find(videoUrl)
+                        ?.groupValues?.getOrNull(2)?.toIntOrNull()
+                    ?: 0
+                val data = PinterestData(
+                    videoUrl = videoUrl,
+                    height = height.takeIf { it in 1..2160 } ?: 0,
+                    mimeType = "video/mp4",
+                    title = null,
+                    thumbnailUrl = null,
+                    durationSeconds = 0
+                )
+                if (best == null || data.height > best.height) best = data
+            }
+            return best
         }
 
         /** Título do pin: a parte antes de " | " (o resto são interesses relacionados). */
@@ -547,27 +643,237 @@ class DirectSocialExtractor(private val client: OkHttpClient) : VideoExtractor {
 
         /** Dados do vídeo de uma página do Facebook. */
         internal data class FacebookData(
+            /** Melhor URL progressiva (com áudio) — ou o melhor vídeo DASH se não houver. */
             val videoUrl: String,
             val title: String?,
-            val thumbnailUrl: String?
+            val thumbnailUrl: String?,
+            /** Formatos oferecidos na tela (720p+ quando a fonte tem). */
+            val formats: List<VideoFormat> = emptyList(),
+            /** Áudios do manifesto DASH (para mesclar com o vídeo-only). */
+            val audioFormats: List<AudioFormat> = emptyList(),
+            val durationSeconds: Long = 0
         )
 
-        /**
-         * Parse da página do Facebook: `"playable_url_quality_hd"` (HD),
-         * senão `"playable_url"` (SD), senão `og:video`. As URLs vêm com
-         * escapes JSON (`\/`, `\uXXXX`) — o unescape é feito aqui.
-         * Null = nenhum URL de vídeo na página.
-         */
-        internal fun parseFacebookHtml(html: String): FacebookData? {
-            val hd = jsonStringAfter(html, "playable_url_quality_hd")?.takeIf { it.isNotBlank() }
-            val sd = jsonStringAfter(html, "playable_url")?.takeIf { it.isNotBlank() }
-            val og = metaContent(html, "og:video:secure_url") ?: metaContent(html, "og:video")
-            val videoUrl = hd ?: sd ?: og ?: return null
-            val title = metaContent(html, "og:title")
-                ?.substringBefore(" | ")?.trim()?.takeIf { it.isNotBlank() }
-            val thumbnail = metaContent(html, "og:image")
-            return FacebookData(videoUrl = videoUrl, title = title, thumbnailUrl = thumbnail)
+        /** Cabeçalhos de um Chrome desktop navegando (sem eles o Facebook dá 400/página vazia). */
+        internal fun facebookHeaders(): Map<String, String> = linkedMapOf(
+            "User-Agent" to DESKTOP_USER_AGENT,
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language" to "en-US,en;q=0.9,pt-BR;q=0.8",
+            "Sec-Fetch-Dest" to "document",
+            "Sec-Fetch-Mode" to "navigate",
+            "Sec-Fetch-Site" to "none",
+            "Sec-Fetch-User" to "?1",
+            "Upgrade-Insecure-Requests" to "1",
+            "Sec-Ch-Ua-Mobile" to "?0",
+            "Sec-Ch-Ua-Platform" to "\"Windows\""
+        )
+
+        /** m./mbasic./web./touch.facebook.com -> www.facebook.com (a versão com o JSON do vídeo). */
+        internal fun normalizeFacebookUrl(url: String): String {
+            val parsed = runCatching { URL(url) }.getOrNull() ?: return url
+            val host = parsed.host.lowercase()
+            val mobileHosts = setOf("m.facebook.com", "mbasic.facebook.com", "web.facebook.com", "touch.facebook.com", "mobile.facebook.com")
+            if (host !in mobileHosts && host != "facebook.com") return url
+            return url.replaceFirst(Regex("(?i)^https?://[^/]+"), "https://www.facebook.com")
         }
+
+        /** Página de login com `?next=<url>`: devolve a URL real do post (ou null). */
+        internal fun facebookLoginNext(url: String): String? {
+            if (!url.contains("/login")) return null
+            val raw = Regex("[?&]next=([^&#]+)").find(url)?.groupValues?.getOrNull(1) ?: return null
+            val decoded = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrNull() ?: return null
+            return decoded.takeIf { it.startsWith("http") && !it.contains("/login") }
+        }
+
+        /** ID do vídeo em /videos/<id>, /reel/<id>, watch?v=<id>, video.php?v=<id>, story_fbid=<id>. */
+        internal fun facebookVideoId(url: String): String? {
+            val patterns = listOf(
+                Regex("/videos/(?:[^/?#]+/)?(\\d{6,})"),
+                Regex("/reels?/(\\d{6,})"),
+                Regex("[?&](?:v|video_id|story_fbid)=(\\d{6,})"),
+                Regex("/watch/?\\?v=(\\d{6,})")
+            )
+            for (pattern in patterns) {
+                pattern.find(url)?.groupValues?.getOrNull(1)?.let { return it }
+            }
+            return null
+        }
+
+        /** `<link rel="canonical" href="...">`. */
+        internal fun canonicalLink(html: String): String? {
+            val match = Regex("<link[^>]*rel=[\"']canonical[\"'][^>]*href=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).find(html)
+                ?: Regex("<link[^>]*href=[\"']([^\"']+)[\"'][^>]*rel=[\"']canonical[\"']", RegexOption.IGNORE_CASE).find(html)
+            return match?.groupValues?.getOrNull(1)?.let { htmlUnescape(it) }
+        }
+
+        /**
+         * Parse da página do Facebook (v1.0.5). Fontes, em ordem:
+         * - manifesto DASH (`manifest_xml` / `dash_manifest`): vídeo-only
+         *   com altura real (720p, 1080p...) + áudio — dá as qualidades altas;
+         * - progressivos com áudio: `browser_native_hd_url`,
+         *   `playable_url_quality_hd`, `progressive_urls` (HD) e os SD
+         *   (`browser_native_sd_url`, `playable_url`);
+         * - `og:video` como último recurso.
+         * Quando [videoId] é conhecido, procura primeiro perto do objeto
+         * desse vídeo (a página traz também vídeos relacionados).
+         * Null = nenhuma URL de vídeo na página.
+         */
+        internal fun parseFacebookHtml(html: String, videoId: String? = null): FacebookData? {
+            val scope = videoId?.let { facebookVideoScope(html, it) }
+            return (scope?.let { parseFacebookScope(it, html) }) ?: parseFacebookScope(html, html)
+        }
+
+        /** Trecho da página ao redor do objeto do vídeo [videoId] (ou null). */
+        private fun facebookVideoScope(html: String, videoId: String): String? {
+            val keys = listOf("\"video_id\":\"$videoId\"", "\"videoId\":\"$videoId\"", "\"id\":\"$videoId\"")
+            val index = keys.map { html.indexOf(it) }.filter { it >= 0 }.minOrNull() ?: return null
+            val start = (index - 60_000).coerceAtLeast(0)
+            val end = (index + 400_000).coerceAtMost(html.length)
+            return html.substring(start, end)
+        }
+
+        private fun parseFacebookScope(text: String, fullHtml: String): FacebookData? {
+            val hd = firstNonBlank(
+                jsonStringAfter(text, "browser_native_hd_url"),
+                jsonStringAfter(text, "playable_url_quality_hd"),
+                facebookProgressiveByQuality(text, "HD")
+            )
+            val sd = firstNonBlank(
+                jsonStringAfter(text, "browser_native_sd_url"),
+                jsonStringAfter(text, "playable_url"),
+                facebookProgressiveByQuality(text, "SD")
+            )
+            val (dashVideos, dashAudios) = parseFacebookDash(text)
+            val og = metaContent(fullHtml, "og:video:secure_url") ?: metaContent(fullHtml, "og:video")
+            val progressiveBest = hd ?: sd ?: og
+            val bestDash = dashVideos.maxByOrNull { it.height }
+            val videoUrl = progressiveBest ?: bestDash?.url ?: return null
+
+            val formats = mutableListOf<VideoFormat>()
+            if (dashVideos.isNotEmpty() && dashAudios.isNotEmpty()) {
+                // Qualidades reais do DASH (vídeo-only, mescladas com o áudio).
+                val hdDash = dashVideos.filter { it.height >= 720 }
+                formats += if (hdDash.isNotEmpty()) hdDash else listOfNotNull(bestDash)
+                // O progressivo HD entra como opção "HD" (já com áudio) só se
+                // o DASH não tiver nada a partir de 720p.
+                if (hdDash.isEmpty() && hd != null) {
+                    formats += progressiveFormat("HD", hd)
+                }
+            } else {
+                if (hd != null) formats += progressiveFormat("HD", hd)
+                if (sd != null && hd == null) formats += progressiveFormat("SD", sd)
+                if (formats.isEmpty() && og != null) formats += progressiveFormat("Original", og)
+            }
+            if (formats.isEmpty()) formats += progressiveFormat("Original", videoUrl)
+
+            val title = metaContent(fullHtml, "og:title")
+                ?.substringBefore(" | ")?.trim()?.takeIf { it.isNotBlank() }
+            val thumbnail = metaContent(fullHtml, "og:image")
+            val durationMs = jsonLongAfter(text, "playable_duration_in_ms")
+            val durationSec = durationMs?.let { it / 1000 }
+                ?: jsonLongAfter(text, "length_in_second")
+                ?: 0L
+            return FacebookData(
+                videoUrl = videoUrl,
+                title = title,
+                thumbnailUrl = thumbnail,
+                formats = formats.distinctBy { it.qualityLabel }.sortedByDescending { it.height },
+                audioFormats = dashAudios,
+                durationSeconds = durationSec.coerceAtLeast(0)
+            )
+        }
+
+        private fun progressiveFormat(label: String, url: String): VideoFormat {
+            val height = facebookHeightFromUrl(url)
+            return VideoFormat(
+                qualityLabel = if (height != null && height > 0) "${height}p" else label,
+                height = height ?: 0,
+                url = url,
+                mimeType = "video/mp4",
+                sizeBytes = null,
+                videoOnly = false
+            )
+        }
+
+        /**
+         * Altura de um vídeo progressivo do Facebook lida do parâmetro `efg`
+         * (JSON em base64 com a "vencode_tag", ex.: `..._720p`). Null quando
+         * não dá para saber — nunca inventa.
+         */
+        internal fun facebookHeightFromUrl(url: String): Int? {
+            val efg = Regex("[?&]efg=([^&]+)").find(url)?.groupValues?.getOrNull(1) ?: return null
+            val decoded = runCatching {
+                val raw = java.net.URLDecoder.decode(efg, "UTF-8")
+                String(java.util.Base64.getDecoder().decode(raw.padEnd((raw.length + 3) / 4 * 4, '=')), Charsets.UTF_8)
+            }.getOrNull() ?: return null
+            return Regex("(\\d{3,4})p\\b").find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.takeIf { it in 144..4320 }
+        }
+
+        /** `progressive_urls`: `{"progressive_url":"...","metadata":{"quality":"HD"}}`. */
+        private fun facebookProgressiveByQuality(text: String, quality: String): String? {
+            val array = jsonArrayAfter(text, "progressive_urls") ?: return null
+            for (obj in splitTopLevelObjects(array)) {
+                val q = jsonStringAfter(obj, "quality") ?: continue
+                if (!q.equals(quality, ignoreCase = true)) continue
+                jsonStringAfter(obj, "progressive_url")?.takeIf { it.isNotBlank() }?.let { return it }
+            }
+            return null
+        }
+
+        /**
+         * Manifesto DASH do Facebook (XML escapado dentro do JSON). Cada
+         * `<Representation>` tem mimeType, height/width ou bandwidth e o
+         * `<BaseURL>` (com `&amp;`). Devolve (vídeos-only, áudios).
+         */
+        internal fun parseFacebookDash(text: String): Pair<List<VideoFormat>, List<AudioFormat>> {
+            val xml = firstNonBlank(
+                jsonStringAfter(text, "manifest_xml"),
+                jsonStringAfter(text, "dash_manifest"),
+                jsonStringAfter(text, "dash_manifest_xml_string")
+            ) ?: return emptyList<VideoFormat>() to emptyList<AudioFormat>()
+            val videos = linkedMapOf<Int, Pair<VideoFormat, Long>>()
+            val audios = mutableListOf<AudioFormat>()
+            val repRegex = Regex("<Representation\\b([^>]*)>(.*?)</Representation>", RegexOption.DOT_MATCHES_ALL)
+            for (match in repRegex.findAll(xml)) {
+                val attrs = match.groupValues[1]
+                val inner = match.groupValues[2]
+                val baseUrl = Regex("<BaseURL>(.*?)</BaseURL>", RegexOption.DOT_MATCHES_ALL)
+                    .find(inner)?.groupValues?.getOrNull(1)?.trim()?.let { htmlUnescape(it) }
+                    ?.takeIf { it.startsWith("http") } ?: continue
+                val mime = xmlAttr(attrs, "mimeType") ?: ""
+                val bandwidth = xmlAttr(attrs, "bandwidth")?.toLongOrNull() ?: 0L
+                if (mime.startsWith("audio")) {
+                    val kbps = (bandwidth / 1000).toInt().coerceAtLeast(1)
+                    audios += AudioFormat(bitrateKbps = kbps, url = baseUrl, mimeType = "audio/mp4", sizeBytes = null)
+                } else if (mime.startsWith("video")) {
+                    val width = xmlAttr(attrs, "width")?.toIntOrNull() ?: 0
+                    val heightAttr = xmlAttr(attrs, "height")?.toIntOrNull() ?: 0
+                    val labelHeight = xmlAttr(attrs, "FBQualityLabel")
+                        ?.let { Regex("(\\d{3,4})p").find(it)?.groupValues?.getOrNull(1)?.toIntOrNull() }
+                    // Rótulo pelo lado menor (vídeo vertical 1080x1920 = 1080p).
+                    val height = labelHeight ?: listOf(width, heightAttr).filter { it > 0 }.minOrNull() ?: continue
+                    val format = VideoFormat(
+                        qualityLabel = "${height}p",
+                        height = height,
+                        url = baseUrl,
+                        mimeType = "video/mp4",
+                        sizeBytes = null,
+                        videoOnly = true
+                    )
+                    val existing = videos[height]
+                    if (existing == null || bandwidth > existing.second) videos[height] = format to bandwidth
+                }
+            }
+            return videos.values.map { it.first }.sortedBy { it.height } to
+                audios.sortedBy { it.bitrateKbps }
+        }
+
+        private fun xmlAttr(attrs: String, name: String): String? =
+            Regex("\\b${Regex.escape(name)}=\"([^\"]*)\"").find(attrs)?.groupValues?.getOrNull(1)
+
+        private fun firstNonBlank(vararg values: String?): String? =
+            values.firstOrNull { !it.isNullOrBlank() }
 
         // ------------------------------------------- helpers de JSON/HTML ---
 

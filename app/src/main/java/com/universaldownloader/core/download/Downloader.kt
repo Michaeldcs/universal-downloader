@@ -86,6 +86,75 @@ class Downloader(
         }
         destFile.parentFile?.mkdirs()
 
+        // v1.0.5 — dois reforços contra o "parado / interrompido":
+        // (1) googlevideo (YouTube) em BLOCOS de [CHUNK_SIZE_BYTES] com
+        //     `Range: bytes=a-b` — o YouTube corta/estrangula pedidos
+        //     abertos grandes (era o "unexpected end of stream" após poucos
+        //     KB); blocos de 10 MB são como o player e o yt-dlp pedem;
+        // (2) RETOMADA AUTOMÁTICA quando a conexão cai no meio do corpo
+        //     (não stall): até [MAX_RESUME_ATTEMPTS] tentativas seguidas
+        //     sem progresso, continuando do byte em que parou.
+        val chunked = isChunkedHost(url)
+        var knownTotal: Long? = null
+        var restarted = false
+        var failuresWithoutProgress = 0
+        while (true) {
+            coroutineContext.ensureActive()
+            val start = if (destFile.exists()) destFile.length() else 0L
+            if (chunked && knownTotal != null && start >= knownTotal) {
+                return@withContext DownloadOutcome(start, knownTotal, restarted)
+            }
+            val rangeEnd = if (chunked) start + CHUNK_SIZE_BYTES - 1 else null
+            try {
+                val result = downloadOnce(url, destFile, rangeEnd, knownTotal, onProgress)
+                restarted = restarted || result.outcome.restartedFromScratch
+                if (!chunked || result.fullBody) {
+                    return@withContext result.outcome.copy(restartedFromScratch = restarted)
+                }
+                val total = result.outcome.totalBytes
+                    ?: return@withContext result.outcome.copy(restartedFromScratch = restarted)
+                knownTotal = total
+                val now = destFile.length()
+                if (now >= total) {
+                    return@withContext DownloadOutcome(now, total, restarted)
+                }
+                if (now <= start) {
+                    // Bloco vazio: evita laço infinito.
+                    if (++failuresWithoutProgress > MAX_RESUME_ATTEMPTS) {
+                        throw IOException("O servidor parou de enviar dados ($now de $total bytes).")
+                    }
+                } else {
+                    failuresWithoutProgress = 0
+                }
+            } catch (e: TransferIOException) {
+                coroutineContext.ensureActive()
+                val now = if (destFile.exists()) destFile.length() else 0L
+                // Stall (watchdog) mantém o comportamento de antes: falha
+                // na hora com a mensagem clara. Queda de conexão retoma.
+                if (e.stalled) throw e
+                if (now > start) failuresWithoutProgress = 0 else failuresWithoutProgress++
+                if (failuresWithoutProgress > MAX_RESUME_ATTEMPTS || now <= 0L && !chunked) throw e
+                delay(RESUME_DELAY_MS)
+            }
+        }
+        @Suppress("UNREACHABLE_CODE")
+        throw IllegalStateException("laço de download terminou sem resultado")
+    }
+
+    /** Resultado de UMA requisição HTTP. */
+    private data class OnceResult(
+        val outcome: DownloadOutcome,
+        /** True quando o servidor ignorou o Range e mandou o arquivo inteiro (200). */
+        val fullBody: Boolean
+    )
+
+    private suspend fun downloadOnce(
+        url: String,
+        destFile: File,
+        rangeEnd: Long?,
+        knownTotal: Long?,
+        onProgress: suspend (downloaded: Long, total: Long?) -> Unit
+    ): OnceResult = coroutineScope {
         val existingBytes = if (destFile.exists()) destFile.length() else 0L
         val requestBuilder = Request.Builder().url(url)
             // Headers de navegador real em TODA requisição: sem User-Agent
@@ -95,7 +164,7 @@ class Downloader(
             .header("Accept", ACCEPT_HEADER)
             .header("Accept-Language", ACCEPT_LANGUAGE_HEADER)
             // Range SEMPRE (mesmo do zero): players pedem o vídeo assim.
-            .header("Range", "bytes=$existingBytes-")
+            .header("Range", if (rangeEnd != null) "bytes=$existingBytes-$rangeEnd" else "bytes=$existingBytes-")
 
         val call = client.newCall(requestBuilder.build())
         // Job NÃO tem invokeOnCancellation (só CancellableContinuation
@@ -118,22 +187,20 @@ class Downloader(
         val stalled = AtomicBoolean(false)
         val headersReceived = AtomicBoolean(false)
 
-        coroutineScope {
-            val watchdog = launch {
-                while (isActive) {
-                    delay(WATCHDOG_CHECK_INTERVAL_MS)
-                    if (System.nanoTime() - lastByteAtNanos.get() > stallTimeoutSeconds * 1_000_000_000L) {
-                        stalled.set(true)
-                        call.cancel()
-                        break
-                    }
+        val watchdog = launch {
+            while (isActive) {
+                delay(WATCHDOG_CHECK_INTERVAL_MS)
+                if (System.nanoTime() - lastByteAtNanos.get() > stallTimeoutSeconds * 1_000_000_000L) {
+                    stalled.set(true)
+                    call.cancel()
+                    break
                 }
             }
-            try {
-                downloadWithCall(call, url, destFile, existingBytes, onProgress, lastByteAtNanos, headersReceived, stalled)
-            } finally {
-                watchdog.cancel()
-            }
+        }
+        try {
+            downloadWithCall(call, url, destFile, existingBytes, knownTotal, onProgress, lastByteAtNanos, headersReceived, stalled)
+        } finally {
+            watchdog.cancel()
         }
     }
 
@@ -142,11 +209,12 @@ class Downloader(
         url: String,
         destFile: File,
         existingBytes: Long,
+        knownTotal: Long?,
         onProgress: suspend (downloaded: Long, total: Long?) -> Unit,
         lastByteAtNanos: AtomicLong,
         headersReceived: AtomicBoolean,
         stalled: AtomicBoolean
-    ): DownloadOutcome {
+    ): OnceResult {
         val response = try {
             call.execute()
         } catch (e: IOException) {
@@ -160,7 +228,10 @@ class Downloader(
             when {
                 res.code == 416 -> {
                     // Range além do fim: o arquivo já está completo.
-                    return DownloadOutcome(existingBytes, existingBytes, restartedFromScratch = false)
+                    return OnceResult(
+                        DownloadOutcome(existingBytes, existingBytes, restartedFromScratch = false),
+                        fullBody = true
+                    )
                 }
                 !res.isSuccessful -> {
                     throw IOException("Servidor respondeu HTTP ${res.code} ao baixar o arquivo.")
@@ -174,7 +245,10 @@ class Downloader(
             }
 
             val contentLength = res.body?.contentLength()?.takeIf { it >= 0 }
-            val totalBytes: Long? = if (resumed && contentLength != null) {
+            // v1.0.5: o total real vem do Content-Range ("bytes a-b/TOTAL")
+            // quando o servidor responde 206 — necessário nos blocos.
+            val rangeTotal = if (res.code == 206) parseContentRangeTotal(res.header("Content-Range")) else null
+            val totalBytes: Long? = rangeTotal ?: knownTotal ?: if (resumed && contentLength != null) {
                 existingBytes + contentLength
             } else {
                 contentLength
@@ -205,13 +279,33 @@ class Downloader(
                 coroutineContext.ensureActive()
                 throw stallOrNetworkError(e, stalled, headersReceived, downloaded, totalBytes)
             }
-            DownloadOutcome(
-                bytesDownloaded = downloaded,
-                totalBytes = totalBytes,
-                restartedFromScratch = existingBytes > 0 && !resumed
+            OnceResult(
+                DownloadOutcome(
+                    bytesDownloaded = downloaded,
+                    totalBytes = totalBytes,
+                    restartedFromScratch = existingBytes > 0 && !resumed
+                ),
+                fullBody = res.code != 206
             )
         }
     }
+
+    /** Falha de transferência com o motivo real (mensagem) e se foi stall do watchdog. */
+    class TransferIOException(
+        message: String,
+        cause: Throwable?,
+        val stalled: Boolean
+    ) : IOException(message, cause)
+
+    /** Hosts baixados em blocos com Range fechado (YouTube/googlevideo). */
+    private fun isChunkedHost(url: String): Boolean {
+        val host = runCatching { java.net.URL(url).host.lowercase() }.getOrNull() ?: return false
+        return host.endsWith("googlevideo.com")
+    }
+
+    /** "bytes 0-1023/4096" -> 4096 (null quando ausente ou "*"). */
+    private fun parseContentRangeTotal(header: String?): Long? =
+        header?.substringAfterLast('/', "")?.trim()?.toLongOrNull()?.takeIf { it > 0 }
 
     /**
      * Converte uma falha de rede no erro que o usuário vai ver (FAILED
@@ -225,34 +319,37 @@ class Downloader(
         headersReceived: AtomicBoolean,
         downloadedSoFar: Long,
         totalSoFar: Long?
-    ): IOException {
+    ): TransferIOException {
         if (stalled.get()) {
             val totalText = totalSoFar?.let { " de $it" } ?: ""
             return if (!headersReceived.get()) {
-                IOException(
+                TransferIOException(
                     "Download travado: o servidor não respondeu em ${stallTimeoutSeconds}s. " +
-                        "Verifique a sua conexão e tente novamente."
+                        "Verifique a sua conexão e tente novamente.",
+                    cause, stalled = true
                 )
             } else if (downloadedSoFar <= 0L) {
-                IOException(
+                TransferIOException(
                     "Download travado: o servidor não enviou nenhum dado em ${stallTimeoutSeconds}s. " +
-                        "Verifique a sua conexão e tente novamente."
+                        "Verifique a sua conexão e tente novamente.",
+                    cause, stalled = true
                 )
             } else {
-                IOException(
+                TransferIOException(
                     "Download travado: o servidor parou de enviar dados por ${stallTimeoutSeconds}s " +
                         "($downloadedSoFar bytes$totalText baixados). " +
-                        "Verifique a sua conexão e tente novamente."
+                        "Verifique a sua conexão e tente novamente.",
+                    cause, stalled = true
                 )
             }
         }
         return if (downloadedSoFar > 0L) {
-            IOException(
+            TransferIOException(
                 "Download interrompido após $downloadedSoFar bytes: ${cause.message}",
-                cause
+                cause, stalled = false
             )
         } else {
-            IOException("Falha de rede ao baixar: ${cause.message}", cause)
+            TransferIOException("Falha de rede ao baixar: ${cause.message}", cause, stalled = false)
         }
     }
 
@@ -263,6 +360,15 @@ class Downloader(
 
     companion object {
         private const val DEFAULT_BUFFER_SIZE = 32 * 1024
+
+        /** Tamanho do bloco com Range fechado no googlevideo (10 MB, como o yt-dlp). */
+        const val CHUNK_SIZE_BYTES = 10L * 1024 * 1024
+
+        /** Retomadas seguidas sem nenhum byte novo antes de desistir. */
+        private const val MAX_RESUME_ATTEMPTS = 4
+
+        /** Espera antes de retomar após queda de conexão. */
+        private const val RESUME_DELAY_MS = 1_500L
 
         /** Segundos sem receber nenhum byte antes de abortar como travado. */
         const val DEFAULT_STALL_TIMEOUT_SECONDS = 30L
