@@ -9,7 +9,6 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.universaldownloader.core.download.DownloadDao
@@ -77,30 +76,21 @@ class RepositoryImpl(
             qualityLabel: String
         ): ChosenStreams = when (type) {
             DownloadType.VIDEO -> {
-                val requestedHeight = qualityLabel.filter { it.isDigit() }.toIntOrNull()
-                val exact = info.videoFormats.filter { it.qualityLabel == qualityLabel }
-                // v1.0.5: nunca escolhe ABAIXO do pedido quando a fonte tem
-                // o pedido. Sem o rótulo exato, usa a menor altura >= pedida
-                // e, só se não houver, a maior disponível (o teto real da
-                // fonte — nunca inventa qualidade).
-                val fallback = requestedHeight?.let { h ->
-                    info.videoFormats.filter { it.height >= h }.minByOrNull { it.height }
-                } ?: info.videoFormats.maxByOrNull { it.height }
                 val video = if (info.platform == Platform.YOUTUBE) {
-                    exact.firstOrNull { it.videoOnly }
-                        ?: exact.firstOrNull()
-                        ?: fallback
+                    info.videoFormats.firstOrNull { it.videoOnly && it.qualityLabel == qualityLabel }
+                        ?: info.videoFormats.firstOrNull { it.qualityLabel == qualityLabel }
+                        ?: info.videoFormats.maxByOrNull { it.height }
                         ?: throw IllegalArgumentException("Qualidade \"$qualityLabel\" não disponível para este vídeo.")
                 } else {
-                    // Outras plataformas: o progressivo (já com áudio) na
-                    // altura pedida é o mais simples; senão o vídeo-only
-                    // naquela altura (mesclado com o melhor áudio).
-                    exact.firstOrNull { !it.videoOnly }
-                        ?: exact.firstOrNull()
-                        ?: fallback
+                    info.videoFormats.firstOrNull { it.qualityLabel == qualityLabel }
+                        ?: info.videoFormats.maxByOrNull { it.height }
                         ?: throw IllegalArgumentException("Qualidade \"$qualityLabel\" não disponível para este vídeo.")
                 }
-                val audio = if (video.videoOnly) bestAudioForMerge(info.audioFormats) else null
+                val audio = if (video.videoOnly) {
+                    info.audioFormats.maxByOrNull { it.bitrateKbps }
+                } else {
+                    null
+                }
                 ChosenStreams(video.url, audio?.url, video.videoOnly, null)
             }
             DownloadType.AUDIO -> {
@@ -114,15 +104,6 @@ class RepositoryImpl(
                 ChosenStreams(videoFallback, audio?.url, false, requestedKbps)
             }
         }
-
-        /**
-         * Melhor áudio para mesclar num MP4: prefere AAC/M4A (audio/mp4) —
-         * cópia direta para MP4 sem re-encode, compatível com qualquer
-         * player — e só usa outro (Opus/WebM) se não houver M4A.
-         */
-        internal fun bestAudioForMerge(audios: List<com.universaldownloader.core.model.AudioFormat>) =
-            audios.filter { it.mimeType == "audio/mp4" }.maxByOrNull { it.bitrateKbps }
-                ?: audios.maxByOrNull { it.bitrateKbps }
 
         /** Streams escolhidos na criação do download (guardados no Room). */
         internal data class ChosenStreams(
@@ -255,12 +236,8 @@ class RepositoryImpl(
     private fun workName(id: String) = "download-$id"
 
     private fun enqueueWork(id: String, replace: Boolean) {
-        // v1.0.5: trabalho EXPEDITED — começa na hora (antes podia esperar
-        // o agendador do sistema e ficar "parado em 0" até o app ser
-        // reaberto). Sem cota de expedited, roda como trabalho normal.
         val request = OneTimeWorkRequestBuilder<DownloadWorker>()
             .setInputData(workDataOf(DownloadWorker.KEY_DOWNLOAD_ID to id))
-            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .addTag("download")
             .build()
         WorkManager.getInstance(appContext).enqueueUniqueWork(

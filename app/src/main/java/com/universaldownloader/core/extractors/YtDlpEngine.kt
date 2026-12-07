@@ -339,15 +339,6 @@ class YtDlpEngine(
                 initBlock = {
                     val appContext = context.applicationContext
                     YoutubeDL.init(appContext)
-                    // v1.0.5: o FFmpeg do youtubedl-android NUNCA era
-                    // inicializado. Sem FFmpeg.init() o yt-dlp não consegue
-                    // mesclar vídeo + áudio separados (DASH) e, com o seletor
-                    // "bv+ba/b", caía para o formato único "b" — no YouTube
-                    // é o progressivo 360p. Falha aqui não derruba o motor
-                    // (o download ainda funciona pelo caminho direto + o
-                    // FFmpegKit do app), mas é registrada.
-                    runCatching { com.yausername.ffmpeg.FFmpeg.getInstance().init(appContext) }
-                        .onFailure { runCatching { Log.w(TAG, "Falha ao inicializar o FFmpeg do yt-dlp (merge pelo yt-dlp indisponível).", it) } }
                     // v1.0.3 (Seal): o aria2c é inicializado à parte, no
                     // App.onCreate dele. Melhor esforço aqui: se a
                     // extração do aria2c falhar, o motor continua Ready

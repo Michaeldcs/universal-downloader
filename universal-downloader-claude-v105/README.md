@@ -1,0 +1,373 @@
+# Universal Downloader
+
+Aplicativo Android (Kotlin + Jetpack Compose) para baixar vídeos e extrair áudio (MP3)
+a partir de links de várias plataformas. Funciona de verdade: identificação real do link,
+download com progresso, junção de vídeo+áudio com FFmpeg e extração de MP3.
+
+> Status: **v1.0.8 (versionCode 9)** — yt-dlp como caminho primário de
+> extração e download (direção do estudo do Seal 1.13.1,
+> `relatorio-seal-enderecamento-v2.md`). Histórico das versões abaixo.
+
+## v1.0.8 — yt-dlp primário, como o Seal (2026-12-06)
+
+Problemas no aparelho (v1.0.6): X baixava com "Falha ao baixar o stream
+(HLS)"; `pin.it` falhava na análise; YouTube Shorts falhava
+(`SignInConfirmNotBotException` da NewPipe). Todos estavam em código
+próprio — o Seal não tem extrator próprio e entrega tudo ao yt-dlp.
+
+1. **Extração:** `SocialExtractor` (yt-dlp) é o PRIMEIRO da cadeia para
+   YouTube (incl. Shorts), X, Pinterest (incl. `pin.it`), Facebook,
+   Instagram, TikTok e Vimeo (`RepositoryProvider`). A URL vai verbatim,
+   com `--no-playlist -R 1 --socket-timeout 5`; o JSON é a fonte dos
+   formatos (com `format_id`). Recuperação: atalho resolvido (fb.watch,
+   facebook.com/share, pin.it → `pinterest.com/pin/<id>/`), reparo do motor
+   ou atualização do yt-dlp, e uma última tentativa. Falha do yt-dlp (menos
+   DRM) deixa NewPipe → Vimeo → `DirectSocialExtractor` → `DirectExtractor`
+   tentarem. A mensagem final inclui a linha `ERROR:` real do yt-dlp.
+2. **Qualidade:** `QualityPolicy` (novo) — piso 720p quando a fonte tem,
+   teto 2160p. Download pelo sorter `-S res:<H>,proto,vcodec:h264,ext,acodec:aac`
+   (`res` antes do codec para o 4K não cair no H.264 1080p; `proto` faz o
+   MP4 progressivo do X ganhar do HLS na mesma altura). `-f` só com IDs
+   explícitos (ex.: `137+140/bv*+ba/b`) quando o usuário toca numa
+   qualidade; no caminho rápido, nenhum `-f`. Nova coluna Room `ytdlpFormat`
+   (migração 1→2, histórico preservado). Conferência de resolução com o
+   FFprobe agora aceita vídeo vertical rotulado pelo lado maior.
+3. **Download:** `DownloadWorker` — 1) yt-dlp + aria2c (`--downloader
+   libaria2c.so --concurrent-fragments 8`; se o aria2c falhar, o mesmo
+   pedido com o downloader nativo); 2) OkHttp com os streams da análise
+   (nunca `.m3u8`); 3) re-extração + OkHttp (nunca `.m3u8`); 4) só então
+   HLS via FFmpeg. Áudio MP3 128/192/320 também pelo yt-dlp primeiro. O
+   watchdog conta o crescimento dos arquivos como progresso (aria2c).
+4. **Atualização/reparo:** o que a v1.0.3 fez sobreviveu (STABLE, 1x/24h,
+   silenciosa; reparo apagando o diretório e tentando 1x no init). Novo:
+   trava de uso — a atualização nunca troca o binário no meio de uma
+   análise/download; gatilho também no `onResume`; reparo em tempo de
+   execução quando o erro indica instalação quebrada.
+5. **Regras mantidas:** só vídeo e áudio, sem DRM, sem cookies, sem login
+   no app; layout Liquid Glass e tela inicial numa só vista intocados.
+
+**Verificação:** sem SDK Android aqui (não compila o APK — rode
+`./gradlew assembleDebug testDebugUnitTest`). Com Kotlin 2.0.20 + stubs
+compilaram e passaram: `YtDlpPrimaryTest` (novo, 8), `YtDlpDownloaderTest`
+(15), `YtDlpEngineTest` (+4), `YtDlpDisabledFallbackTest`,
+`RepositoryStreamSelectionTest` (+2), e o ViewModel (rápido sem `-f`,
+escolha com `-f`). Não verificados aqui: `DownloadWorker`,
+`RepositoryImpl`/Room (migração), `MainActivity`, e o comportamento real no
+aparelho com X/Pinterest/Shorts.
+
+## v1.0.5 — correções do teste no aparelho (2026-12-06)
+
+### 1. Crash ao tocar em "Baixar" (e download "sozinho" depois)
+- **Causa:** o `DownloadWorker` usa foreground service do tipo `dataSync`;
+  no Android 14+ (targetSdk 35) o `SystemForegroundService` do WorkManager
+  precisa declarar `foregroundServiceType="dataSync"` no manifesto. Sem isso
+  o `startForeground()` lança exceção **na thread principal, dentro do
+  serviço** (fora do try/catch do worker) e o processo morre. O WorkManager
+  reagendava o trabalho → ao reabrir, aparecia em 0% e depois baixava.
+- **Correções:** `AndroidManifest.xml` (serviço com o tipo); trabalho
+  *expedited* (começa na hora); `startDownload()`/`analyze()` do ViewModel
+  protegidos (erro vira aviso, nunca fecha o app); pedido da permissão de
+  notificação (Android 13+); progresso do yt-dlp chega à tela (sem aria2c) e
+  barra mostra o % mesmo sem tamanho total; progresso zera ao trocar de rota;
+  watchdog do yt-dlp não mata mais downloads saudáveis (carência inicial de
+  120 s e limite próprio para o merge).
+- `Downloader`: YouTube (googlevideo) baixado em **blocos de 10 MB** com
+  `Range` fechado e **retomada automática** quando a conexão cai.
+
+### 2. Qualidade (mínimo 720p, até 4K)
+- **Causas:** (a) NewPipe Extractor 0.25.2 sofria o "SABR" do YouTube e só
+  devolvia o progressivo 360p; (b) o filtro 720p+ era por grupo, então o 360p
+  sempre entrava; (c) as libs nativas do yt-dlp não eram extraídas do APK
+  (`extractNativeLibs=false` no AGP 8) → motor yt-dlp desabilitado; (d) o
+  FFmpeg do yt-dlp nunca era inicializado → sem merge o yt-dlp caía no 360p;
+  (e) o yt-dlp vinha primeiro e o resultado não era conferido.
+- **Correções:** NewPipe **v0.27.1**; youtubedl-android **0.18.1**
+  (Maven Central, Python novo + QuickJS) com `ffmpeg`/`aria2c` do mesmo
+  release; `jniLibs.useLegacyPackaging = true`; `FFmpeg.getInstance().init()`;
+  lista de qualidades = **todas as alturas ≥ 720p** que a fonte tem (720p,
+  1080p, 1440p, 2160p…), só caindo para a maior existente se a fonte não tiver
+  720p; padrão 1080p; nunca escolhe abaixo do pedido; áudio M4A preferido no
+  merge; ordem das rotas: streams escolhidos → yt-dlp (com conferência de
+  resolução via FFprobe) → re-extração.
+
+### 3. Facebook
+- **Causas:** pedido com User-Agent de celular e sem cabeçalhos de navegação
+  (Facebook responde 400/página vazia ou manda para m.facebook.com); chaves
+  antigas (`playable_url`); falha devolvia "precisa de login" **sem deixar o
+  yt-dlp tentar**; links `/share/` caindo no login.
+- **Correções:** Chrome desktop + cabeçalhos completos; parse de
+  `browser_native_hd_url/sd_url`, `playable_url(_quality_hd)`,
+  `progressive_urls` e do **manifesto DASH** (`manifest_xml`/`dash_manifest`,
+  com 720p/1080p vídeo-only + áudio, mesclados pelo FFmpeg); busca perto do
+  ID do vídeo; `?next=` do login e `og:url`/canonical recuperam o post real;
+  falha sempre permite o fallback para o yt-dlp.
+
+### 4. Tela inicial em uma só vista
+- Topo **fixo e compacto**: título de 1 linha (estado do extrator vira um
+  selo), campo de link com botão Colar, Vídeo/Áudio (46 dp), qualidades numa
+  linha, **Baixar** e pasta de saída numa linha. Só a parte de baixo
+  (análise, progresso, histórico) rola. Visual Liquid Glass mantido.
+- O link é analisado sozinho ao colar; **um toque em Baixar** analisa (se
+  preciso) e já baixa na qualidade escolhida (padrão 1080p).
+- Extra: "Abrir" do download concluído funciona (URI `content://`).
+
+### Verificação desta rodada
+- **Não foi possível compilar o APK aqui** (o ambiente não alcança o Google
+  Maven/Maven Central). Compile com `./gradlew assembleDebug` (o
+  `gradle-wrapper.properties` voltou a apontar para services.gradle.org).
+- Verificado com o compilador Kotlin 2.0.20 + stubs: `DirectSocialExtractor`,
+  `ShareLinkResolver`, `Downloader`, `YtDlpDownloader`, `YtDlpEngine`,
+  `MainViewModel` e a escolha de streams compilam; rodaram e passaram:
+  `YtDlpDownloaderTest` + `YtDlpEngineTest` (23), `RepositoryStreamSelectionTest`
+  (9), parser do Facebook (fixtures novas e antigas), download em blocos e
+  retomada após queda, e o fluxo "um toque baixa 1080p" do ViewModel.
+- APIs da NewPipe v0.27.1 e do youtubedl-android 0.18 conferidas no código-fonte
+  oficial. Não verificados aqui: Compose (HomeScreen/LiquidGlass), WorkManager
+  (DownloadWorker) e o comportamento real no aparelho/YouTube/Facebook ao vivo.
+- Pendência conhecida (fora dos 4 itens): o `ffmpeg-kit-min` não tem encoder
+  MP3; a conversão para MP3 depende do yt-dlp (agora funcional com o 0.18.1).
+
+## Estrutura
+
+```
+app/src/main/java/com/universaldownloader/
+  core/            # contratos: modelos, extratores, repositório
+  core/extractors/ # adaptadores por plataforma (YouTube/NewPipe, direto, Vimeo, yt-dlp)
+  core/download/   # DownloadManager (OkHttp + WorkManager), FFmpeg, Room
+  ui/              # MainViewModel + telas Compose (Início, Navegador, Contas)
+  browser/         # WebView integrada + contas conectadas
+```
+
+## Compilar
+
+Pré-requisitos: JDK 17, Android SDK com `platforms;android-35` e `build-tools;35.0.0`.
+
+```bash
+export JAVA_HOME=~/workspace/tools/jdk-17.x.x
+./gradlew assembleDebug
+# APK em: app/build/outputs/apk/debug/app-debug.apk
+```
+
+## Verificação
+
+Verificado em 2026-12-06 (agente de build, neste sandbox).
+
+### Compilação — OK (v1.0.1)
+- `./gradlew assembleDebug` → **BUILD SUCCESSFUL** (4m02s).
+- APK: `app/build/outputs/apk/debug/app-debug.apk` — **202.968.025 bytes (~194 MB)**,
+  MD5 `b188e91b9410e8cbca31f9d87832c783`, versionCode 2 / versionName "1.0.1".
+- Ambiente: JDK 17 (Temurin 17.0.21.1+2), Gradle 8.7, AGP 8.5.2, Kotlin 2.0.20,
+  SDK `platforms;android-35` + `build-tools;35.0.0`.
+
+### Testes de unidade — OK (34 testes, 0 falhas, 1 pulado)
+`./gradlew testDebugUnitTest` → **BUILD SUCCESSFUL** (32 s): **34 testes,
+0 falhas, 1 pulado**. O pulado é o teste ao vivo do X (rate limit 429 no IP
+compartilhado do sandbox — ver "Limitações").
+- **Pinterest ao vivo, de ponta a ponta** (`live_pinterestVideoPin_extractsAndDownloadsMp4`):
+  pin "Vegan Chocolate Chickpeas Frosting Recipe [Video]" → título e duração
+  25 s corretos, formato `900p (video/mp4)`, download de **884.335 bytes** com
+  assinatura `ftyp` (MP4 válido).
+- **YouTube ao vivo** (`ExtractionRealTest`): "Big Buck Bunny" 635 s, `[360p]`.
+- **Download** (`DownloaderTest`, servidor HTTP local): completa com e sem
+  `Content-Length` (chunked), com progresso em bytes e User-Agent de navegador.
+- **yt-dlp** (`YtDlpEngineTest`): init concorrente compartilhada, erro real +
+  retry, timeout com conclusão em segundo plano, start idempotente.
+- **Links** (`LinkResolverTest`): classificação de `facebook.com/share/...` e
+  `fb.watch`, resolução de redirecionamento.
+
+### Correções v1.0.1 — o que causava os bugs reportados
+Bugs do usuário (2026-12-06): (1) Facebook/X/Pinterest não analisavam nada
+("extrator não terminou de se preparar"); (2) download do YouTube travava em
+0% e o app fechava; (3) nenhum link além do YouTube funcionava.
+- **yt-dlp nunca ficava pronto (causa raiz 1):** `YoutubeDL.init()` era
+  chamado ao mesmo tempo pela `Application` e pelo `SocialExtractor`, e o
+  `init()` não é sincronizado — a corrida corrompia a inicialização e o
+  `getInfo()` lançava "instance not initialized". Corrigido com
+  `core/extractors/YtDlpEngine.kt` (init ansiosa em `Application.onCreate`,
+  voo único, análise aguarda até 60 s, erro real + `retry()`); o caminho do
+  YouTube via NewPipe não depende do yt-dlp. Estado visível na tela
+  ("Preparando extrator…", erro real + "Tentar de novo").
+- **Download travado em 0% + crash (causa raiz 2):** `DownloadWorker.doWork()`
+  não tinha `try/catch` (qualquer exceção derrubava o worker/app) e, sem
+  `Content-Length`, o progresso ficava parado em 0%. Corrigido em
+  `core/download/Downloader.kt` e `DownloadWorker.kt`: User-Agent de navegador
+  em todos os downloads, progresso em bytes com barra indeterminada sem
+  `Content-Length`, `doWork()` inteiro em `catch (Throwable)` (falha vira
+  FAILED com a mensagem real, nunca crash), e fallback DASH (vídeo+áudio
+  separados com merge via FFmpeg) quando o progressivo falha.
+- **Nenhuma plataforma além do YouTube funcionava (causa raiz 3):** o
+  `SocialExtractor` (yt-dlp) estava inoperante no aparelho, e não havia outro
+  caminho. Criado `core/extractors/DirectSocialExtractor.kt` (extração direta
+  por HTTP + parsers, sem yt-dlp): X via `cdn.syndication.twimg.com`,
+  Pinterest via JSON embutido na página do pin, Facebook via `playable_url`.
+  O `ExtractorRegistryImpl` virou cadeia de fallback (YouTube → Vimeo →
+  DirectSocial → yt-dlp → Direto); `canFallback=true` tenta o próximo
+  adaptador, `needsLogin` é preferido. Links `facebook.com/share/...` e
+  `fb.watch` são resolvidos antes (`ShareLinkResolver.kt`); conteúdo com
+  login mostra mensagem honesta + botão do navegador integrado com
+  re-tentativa automática.
+- **Bug real encontrado nos testes desta rodada:** `DirectSocialExtractor.fetchPage`
+  usava `readByteArray(maxBytes)` do Okio, que exige EXATAMENTE `maxBytes` e
+  lança `EOFException` quando a página é menor que o teto (quase sempre) —
+  TODA extração direta falhava com "Não foi possível acessar". Corrigido com
+  leitura em blocos até `maxBytes` (sem lançar no fim do stream).
+- **Pinterest mudou o formato da página:** o `videoList` antigo (com
+  `__typename: VideoDetail`) sumiu; o vídeo agora vem em `"video_list":
+  {"V_720P": {"url": "...mp4", "width", "height", "duration",
+  "thumbnail": ...}}`. Adicionado `parsePinterestVideoListSnake` + fixture
+  offline (`pinterest_parsesVideoListSnakeJson_currentFormat`).
+- `MainViewModel` expõe `extractorState`, `retryAnalysis()`,
+  `retryExtractorInit()` e `onLoginCompleted(platform)` (re-analisa sozinho
+  quando o erro era login naquela plataforma); `HomeScreen` ganhou
+  `ExtractorStatusRow` e botão "Tentar novamente" no `ErrorCard`.
+
+### Ambiente do sandbox (não afeta o app, só o build aqui)
+- O cache do Gradle sumiu no restart do serviço em 2026-12-06: dependências
+  baixadas de novo (online). O `GRADLE_USER_HOME` usado é
+  `~/workspace/.gradle-home` (gradle.properties só com proxy host/porta, sem
+  credencial); o cache antigo (`/root/.gradle`, `/home/hatch/.gradle`) estava
+  vazio.
+- A CA do MITM do proxy de egresso RODOU (mesmo CN, outra chave): o cacerts
+  do JDK tinha a CA velha e todo TLS da JVM falhava. Corrigido reimportando a
+  CA atual de `/usr/local/share/ca-certificates/hatch-egress-ca.crt` no
+  cacerts do JDK (`~/workspace/tools/jdk-17.0.21.1+2`). Se rodar de novo, é
+  só reimportar.
+- O daemon do Gradle NÃO recebia `-Djava.net.preferIPv4Stack=true` (o
+  `org.gradle.jvmargs` da linha de comando perdia o flag) e abria sockets
+  IPv6, que o sandbox reseta — era o "Connection reset" em todo download de
+  dependência. Corrigido com `JAVA_TOOL_OPTIONS="-Djava.net.preferIPv4Stack=true"`.
+- O token do proxy de egresso roda entre sessões e o daemon guarda o token
+  velho: mandar `Proxy-Authorization` com ele dá 407 em loop ("Too many
+  tunnel connections attempted: 21"). Os testes ao vivo usam o proxy SEM
+  autenticação (CONNECT sem credencial responde 200 nesta VM). No aparelho
+  do usuário não há proxy — nada disso afeta o app.
+
+### Teste de extração REAL — OK (com ressalvas)
+Teste JVM em `app/src/test/java/com/universaldownloader/core/extractors/ExtractionRealTest.kt`
+(`./gradlew testDebugUnitTest --tests "...ExtractionRealTest"`):
+- **YouTube** (`https://www.youtube.com/watch?v=aqz-KE-bpKQ`, "Big Buck Bunny"
+  oficial do Blender): **PASSOU em 3 execuções novas seguidas** (3,5–4,6 s).
+  Retornou título "Big Buck Bunny 60fps 4K - Official Blender Foundation Short
+  Film", autor "Blender", duração 635 s, formatos `[360p]` (alturas ≤ 2160 ✓).
+- **Link direto** (`https://media.w3.org/2010/05/sintel/trailer.mp4`, trailer do
+  Sintel, CC-BY): **PASSOU em todas as execuções (6/6)**. Retornou título
+  "trailer", 1 formato "Original" (video/mp4, 4.372.373 bytes).
+- **Antes da correção, o teste do YouTube era intermitente (1/3)**: o YouTube
+  devolve por vezes a página "Sign in to confirm you're not a bot" para o IP
+  deste sandbox (datacenter, sem login) — cada requisição pode cair na página
+  normal ou na de bot-check. O `YouTubeExtractor` ganhou retentativa (até 3×,
+  1 s entre elas, só para erros genéricos; erros definitivos como vídeo privado
+  ou removido não são repetidos) e passou a acertar 3/3. O mapeamento em si
+  foi provado correto por replicação passo a passo: quando o `getInfo` do
+  NewPipe retorna, todo o resto funciona.
+- Ressalva: desta rede o YouTube só expõe o stream progressivo 360p (itag 18);
+  os formatos adaptativos (DASH 720p/1080p/4K) não aparecem sem login — num
+  aparelho comum, com IP residencial, mais formatos podem aparecer. O teste
+  só afirma o que viu aqui.
+
+### Correções feitas para compilar (resumo)
+- Plugin Compose do Kotlin 2.0 (`org.jetbrains.kotlin.plugin.compose`) no lugar
+  do `composeOptions` legado; `buildToolsVersion = "35.0.0"`; ícone adaptativo
+  criado (`ic_launcher` não existia); `AndroidManifest`: `.MainActivity` →
+  `.ui.MainActivity`.
+- NewPipeExtractor: coordenada corrigida para `v0.25.2` (a tag no JitPack tem
+  "v"); `Request` acessado por métodos (`url()`, `headers()`, `httpMethod()`,
+  `dataToSend()` — `httpMethod()` é String); `VideoStream` não tem
+  `averageBitrate` — usa `bitrate`.
+- `Downloader.download` e `FfmpegProcessor` (merge/HLS/MP3): `onProgress` virou
+  `suspend` (quem reporta é um `ProgressReporter` suspenso); o progresso do
+  FFmpegKit é despachado com `launch` a partir do contexto da continuação.
+- `Job` não tem `invokeOnCancellation` (só `CancellableContinuation` tem) e
+  `invokeOnCompletion(onCancelling = true)` é API interna: cancelamento do
+  OkHttp agora usa `invokeOnCompletion { cause -> if (cause is
+  CancellationException) call.cancel() }`.
+- ffmpeg-kit-min 6.0-2 sumiu do Maven Central: resolvido pelo espelho do
+  Google (`maven-central.storage-download.googleapis.com/maven2`) em
+  `settings.gradle.kts`.
+- Teste: repasse do proxy para a JVM de testes + `Authenticator` de proxy em
+  `app/build.gradle.kts`; `fail()` do JUnit retorna `Unit` — o teste usa
+  `throw AssertionError` para o `when` inferir o tipo certo.
+
+### Integração verificada (sem correção necessária)
+- `MainViewModel.startDownload()` passa `outputDirUri = null` e o
+  `RepositoryImpl` já usa a pasta salva via `setOutputDir` (DataStore
+  `output_dir_uri`) nesse caso.
+
+### Limitações / pendências
+- APK de 194 MB (debug, sem splits de ABI): o ffmpeg-kit empacota libs nativas
+  para todas as ABIs + o youtubedl-android traz Python/aria2c. Um release com
+  splits por ABI ficaria bem menor.
+- Download/merge/MP3 e a UI **não foram testados num aparelho ou emulador**
+  aqui (só compilação + testes JVM); o download do YouTube no aparelho e o
+  fallback DASH só serão provados no aparelho do usuário. A causa exata do
+  crash ("o aplicativo fecha") nunca foi confirmada por um log do aparelho —
+  o `try/catch` total no worker cobre o sintoma, mas sem logcat não dá para
+  afirmar qual exceção derrubava o app.
+- **X ao vivo não verificado de ponta a ponta:** o endpoint de syndication
+  responde HTTP 429 (rate limit) no IP de saída compartilhado deste sandbox
+  (5 tentativas, e 404 para outro tweet existente). O parse do X está coberto
+  por fixtures offline; no aparelho (IP residencial) o endpoint pode
+  responder normalmente — ou também limitar. O teste ao vivo pula (skip) com
+  429 em vez de falhar o build.
+- **Facebook ao vivo não verificado a partir do sandbox:** pedidos anônimos
+  recebem HTTP 400 ou página vazia; o parse de `playable_url` está coberto
+  por fixtures offline, e conteúdo com login devolve `needsLogin` com o
+  fluxo do navegador integrado. Vídeo público do Facebook sem login só será
+  provado no aparelho.
+- **yt-dlp no aparelho continua não provado:** a inicialização foi corrigida
+  contra a corrida que a quebrava, mas a extração real via yt-dlp (Python)
+  num aparelho nunca foi exercitada aqui — o caminho direto (sem yt-dlp)
+  existe justamente para não depender dele. Se o yt-dlp falhar no aparelho,
+  a cadeia de fallback tenta o extrator direto e mostra o erro real.
+- O sandbox exigiu gambiarras de ambiente (não afetam o app): forçar IPv4
+  (`-Djava.net.preferIPv4Stack=true`, o sandbox bloqueia TCP IPv6), proxy com
+  autenticação, CA do MITM importada no cacerts do JDK, `gradlew` gerado
+  localmente apontando para o zip do Gradle 8.7 (`distributionUrl=file:...` —
+  em outra máquina, voltar para `https://services.gradle.org/...`). Ver
+  "Ambiente do sandbox" acima para os detalhes desta rodada (CA rodada,
+  token do proxy, `JAVA_TOOL_OPTIONS`).
+- O bucket de amostras do Google (`gtv-videos-bucket`) responde 403 para
+  chamadas anônimas desde 2026-12-06; o teste direto usa o espelho do W3C.
+
+## Verificação — v1.0.2 (2026-12-06, rodada 2, diagnóstico no aparelho)
+
+Diagnóstico real do vídeo do usuário (v1.0.1 no aparelho): (1) banner "Falha ao preparar o extrator (yt-dlp): failed to initialize" persistente; (2) YouTube via NewPipe analisa OK mas o download fica em "0 B" para sempre; (3) Facebook `share/v/...` falha com o erro do yt-dlp.
+
+- **yt-dlp não-bloqueante:** `YtDlpEngine` ganhou o estado `Disabled` — falha de init desabilita o motor permanentemente no processo; `SocialExtractor` retorna na hora com `canFallback=true` + `engineUnavailable=true`; o registro nunca deixa o erro do yt-dlp sobrescrever o erro honesto do extrator direto; banner vermelho removido (só uma linha discreta "Modo direto ativo"). Causa provável do init falhar no aparelho: a extração do runtime Python (~10 MB) + binário yt-dlp (~3 MB) falha (mais provável: falta de espaço interno); a mensagem agora inclui a cadeia de causas, visível no logcat (tag `YtDlpEngine`). Assets confirmados presentes no APK.
+- **Download do YouTube:** reprodução JVM com Big Buck Bunny (itag 18 progressivo): 11 tentativas, 3 sucessos e 8 falhas com `ProtocolException: unexpected end of stream` (em 7 delas, exatamente 6.913 bytes e depois silêncio) — o stream progressivo é instável para clientes que não são o player. `Downloader` ganhou watchdog de stall (30s sem byte → erro claro em PT-BR, ex.: "o servidor não respondeu em 30s"); `Range: bytes=<já-baixado>-` sempre enviado; YouTube VÍDEO agora prefere DASH (vídeo-only na altura pedida + melhor áudio + merge FFmpeg), progressivo só como fallback. Erros de rede/HTTP chegam à UI como FAILED com o motivo real.
+- **Testes:** `./gradlew testDebugUnitTest` — **53 testes, 0 falhas, 1 pulado** (X ao vivo pula com 429 no IP do sandbox). Novos: `YtDlpDisabledFallbackTest` (6), `DownloadReproductionTest` (1), `RepositoryStreamSelectionTest` (6), +4 em `DownloaderTest` (stall).
+- **Build:** `./gradlew assembleDebug` — BUILD SUCCESSFUL; APK v1.0.2 (versionCode 3), 202.968.025 bytes, MD5 `990ff14dd85baae844f41d6c88602af6`.
+- **Limitações:** não testado em aparelho — o download no aparelho do usuário e o fallback DASH só serão provados lá (neste sandbox a extração do BBB só devolveu o progressivo 360p, sem DASH/áudio); X e Facebook ao vivo seguem não verificados a partir do sandbox (429/404/400 no IP compartilhado).
+
+## Verificação — v1.0.3 (2026-12-06, rodada 3, estudo do Seal 1.13.1 com REA)
+
+O usuário mandou o APK do Seal 1.13.1 e pediu para estudar e aplicar no nosso app. Análise por inspeção direta do APK (aapt2, `strings`, dexdump + extração de métodos): o CLI do REA não executou aqui (runtime compilado barrado pela checagem de risco de execução do sandbox), então a análise foi feita à mão sobre o DEX — nenhuma linha de código do Seal foi copiada; só a mecânica observada foi reimplementada. Relatório completo em `~/workspace/game-dev/rea-analysis/seal/relatorio-seal-universal-downloader.md`.
+
+O que o Seal faz de diferente (com evidência no DEX):
+- É um front-end fino sobre o yt-dlp: TODA extração e TODO download passam pelo yt-dlp (youtubedl-android), que usa o **aria2c como downloader externo** e o FFmpeg embutido para mesclar. Nada de download OkHttp próprio.
+- **yt-dlp atualizado em runtime:** `UpdateUtil` lê a pref `yt-dlp_update_channel` e chama `YoutubeDL.updateYoutubeDL(STABLE)`: GET `api.github.com/repos/yt-dlp/yt-dlp/releases/latest`, compara o `tag_name` com a pref `dlpVersion`; se mudou, baixa o asset chamado exatamente `yt-dlp`, apaga `noBackupFilesDir/youtubedl-android/yt-dlp/` e instala o novo. Disparado da Home com intervalo configurável (24h). Versões empacotadas dele: yt-dlp 2024.09.27, Python 3.11, aria2c 1.37.0.
+- **Receita de download:** `--downloader libaria2c.so` em toda execução; a biblioteca injeta `--external-downloader-args "aria2c:--summary-interval=1"`, `aria2c:--ca-certificate=<python>/usr/etc/tls/cert.pem`, `--ffmpeg-location <ffmpegPath>`; o app soma `--concurrent-fragments N`, `--newline`, `--no-mtime`, `--restrict-filenames`, `-4`, `--socket-timeout 30` (download) / `5` (metadados, com `-R 1`), `--no-playlist`, `--no-cache-dir`; progresso pelo callback `(progress 0..100, eta, status)`; cancelamento via `destroyProcessById`. `Aria2c.init(context)` é chamado à parte no `App.onCreate`.
+- **Init:** `init()` descompacta `libpython.zip.so` SÓ se o diretório não existir OU a versão (tamanho do .so) mudou; `init_ytdlp` copia `res/raw/ytdlp` SÓ se o arquivo não existir — uma cópia parcial morta no meio nunca é refeita.
+
+O que foi aplicado (código próprio, nada copiado):
+- **Upgrade do youtubedl-android 0.15.0 → 0.18.1 TENTADO E ABANDONADO:** o artefato existe no Maven Central e no espelho Google (POM/AAR/.module retornam HTTP 200 via curl), mas o Gradle aqui não resolve o módulo (FAILED persistente, sem erro de transferência capturado; o proxy de saída reseta conexões de forma intermitente — ver log do `:app:dependencies`; o JitPack também sofre resets). O 0.15.0 continua — e o binário 2023.03.04 é substituído em runtime pela atualização pró-ativa abaixo. Reavaliar o 0.18.1 quando a rede do sandbox estabilizar.
+- **Novo `YtDlpDownloader` (`core/download/YtDlpDownloader.kt`):** download via yt-dlp + aria2c, com a receita do Seal adaptada (`-f "bv[height<=H]+ba/b[height<=H]"`, `--merge-output-format mp4`, `--remux-video mp4`, `-x --audio-format mp3 --audio-quality <bitrate>K`, `--downloader libaria2c.so`, `--external-downloader-args "aria2c:--summary-interval=1"`, `--concurrent-fragments 8`, `-4`, `--newline`, `--no-mtime`, `--restrict-filenames`, `--socket-timeout 30`, `--no-playlist`). Watchdog de stall de 30s (sem progresso → destrói o processo e erro claro em PT-BR); pausa destrói o processo via `destroyProcessById` e vira `CancellationException` (PAUSED, não FAILED). O `DownloadWorker` tenta esta rota PRIMEIRO quando o motor está Ready (vídeo e áudio); qualquer falha cai para o caminho OkHttp existente (progressivo → DASH). HLS continua no FFmpegKit.
+- **`YtDlpEngine`:** (a) **atualização pró-ativa do yt-dlp** após o init: `updateYoutubeDL(STABLE)` no máximo 1x/24h, em segundo plano, silenciosa (falha de rede não afeta nada; instante registrado ANTES de tentar); (b) **reparo de init:** pré-checagem de espaço livre (< 60 MB → erro claro "espaço insuficiente", sem tentar); se o init falhar, apaga `noBackupFilesDir/youtubedl-android` e tenta UMA vez de novo (resolve binário corrompido por cópia parcial); (c) `Aria2c.init()` chamado após o `YoutubeDL.init()` (melhor esforço — a falha dele não derruba o motor).
+- **`SocialExtractor`:** metadados com `-R 2`, `-4`, `--socket-timeout 15` (era 30) — mesma receita do Seal.
+- **NÃO aplicado (com motivo):** cookies de login (`--cookies` + perfis no banco) — proibido pela spec do app (nunca copiar cookies/tokens; login só na página oficial); download archive (o Room já rastreia concluídos); legendas/thumbnail/metadados/SponsorBlock/mkv (fora do escopo: só vídeo/áudio, MP3 128/192/320); UI de escolha de canal/intervalo de update (fixo STABLE, 24h, silencioso); troca do FFmpegKit (mantido para o fallback OkHttp e HLS).
+
+- **Testes:** `./gradlew testDebugUnitTest` — **70 testes, 5 falhas ao vivo por rede do sandbox, 1 pulado** (YouTube BBB, Pinterest ao vivo, MP4 direto, httpbin e reprodução de download falham com "verifique a sua conexão" — o proxy de saída está resetando conexões externas nesta rodada; em v1.0.2 esses mesmos testes passaram; nada no código deles mudou). **Todos os testes offline e os 15 novos passam** (rodada direcionada: `YtDlpEngineTest`, `YtDlpDownloaderTest`, `YtDlpDisabledFallbackTest`, `DownloaderTest`, `RepositoryStreamSelectionTest` — BUILD SUCCESSFUL). Novos: `YtDlpDownloaderTest` (8: receita de requisição vídeo/áudio, watchdog de stall, cancelamento, arquivo produzido, motor não pronto) e +7 em `YtDlpEngineTest` (reparo, espaço livre, atualização pró-ativa 24h). Dois testes antigos foram atualizados para a nova semântica (cada tentativa de init roda 2 vezes: original + reparo).
+- **Build:** `./gradlew assembleDebug` — BUILD SUCCESSFUL (5m18s); APK v1.0.3 (versionCode 4, versionName "1.0.3"), 202.984.409 bytes, MD5 `28b01e3d1654004d9bb32e80280e845b`. `aapt2 dump badging` confirma `versionCode='4' versionName='1.0.3'`; libs nativas presentes (`libaria2c.so`, `libaria2c.zip.so`, `libffmpeg.so`, `libpython.so`).
+- **Limitações:** nada testado em aparelho — o download via yt-dlp+aria2c, a atualização pró-ativa do yt-dlp e o reparo de init só serão provados no aparelho do usuário. Se o init continuar falhando lá, o app segue em "modo direto" (o motor desabilita e os extratores diretos + NewPipe assumem). O upgrade para o youtubedl-android 0.18.1 (Python 3.11 + yt-dlp atual empacotado) ficou pendente por causa da rede do sandbox — a atualização em runtime cobre o mesmo efeito quando há internet.
+
+## Verificação — v1.0.4 (2026-12-06, merge motor Seal + visual Liquid Glass)
+
+Junção das duas frentes v1.0.3 (motor e vidro) num único projeto, com base no projeto do MOTOR (`~/workspace/apps/universal-downloader/`, versionCode 5 / "1.0.4").
+
+O que veio de cada frente:
+- **Motor (mantido integralmente):** `YtDlpDownloader.kt`, `YtDlpEngine.kt` (reparo de init + update pró-ativo 24h), `SocialExtractor.kt` endurecido, `DownloadWorker.kt`/`RepositoryProvider.kt` (rota yt-dlp preferencial + fallback OkHttp), `YtDlpDownloaderTest.kt`, `YtDlpEngineTest.kt` da v1.0.3. Nenhum arquivo de engine foi tocado no merge.
+- **Visual (portado da cópia glass, byte-idêntico):** `ui/glass/LiquidGlass.kt` (novo — AmbientBackground, GlassSurface, LiquidGlassNavBar com bolha única, GlassSegmentedControl, PillButton etc.), `ui/theme/Theme.kt` (reescrito, sem neon), `ui/MainActivity.kt` (HorizontalPager + cápsula flutuante, sem Navigation Component), `ui/HomeScreen.kt`, `browser/BrowserScreen.kt`, `browser/AccountsScreen.kt`, `res/values/colors.xml`. `app/build.gradle.kts`: +`androidx.compose.foundation:foundation` (HorizontalPager); versionCode 4→5, versionName "1.0.3"→"1.0.4".
+- **Conflitos:** nenhum de lógica. O diff entre as frentes mostrou que a HomeScreen glass já inclui o `ExtractorStatusRow` da v1.0.2 ("Modo direto ativo…") e o `MainViewModel` é idêntico nas duas frentes; `BrowserScreen`/`AccountsScreen` glass são só restyle visual dos mesmos composables (mesmas assinaturas e ViewModels). Verificação estática feita: todos os imports internos dos arquivos portados resolvem no motor (modelos em `Models.kt`, composables em `LiquidGlass.kt`, tema em `Theme.kt`); nenhum símbolo do tema neon antigo (`NeonCyan`, `AppGradients` etc.) é usado fora dos arquivos substituídos; nenhuma referência a `NavHost`/`navController` restou na UI (só o modificador `navigationBarsPadding` e comentários). A dependência `navigation-compose` continua declarada, sem uso.
+
+- **Build — BLOQUEADO PELO AMBIENTE (sem APK):** `./gradlew assembleDebug` NÃO completou — em todas as tentativas (GRADLE_USER_HOME próprio `~/.gradle-home-merge` e o original `~/.gradle-home`, com e sem `--no-daemon`) o cliente Gradle falha com `DaemonConnectionException: Could not receive a message from the daemon` / `IllegalArgumentException: Unexpected type tag 109 found`. Diagnóstico provado: o daemon Gradle 8.7 sobe e escuta em `127.0.0.1:<porta>` (log confirma "Daemon server started"), mas NUNCA aceita a conexão do cliente; o cliente lê o byte 109 ('m') como primeira resposta. Reprodução mínima: um cliente Java puro conectando a um servidor Java puro em `127.0.0.1` recebe `muse: Other TCP connections is turned off for this assistant. To allow it, ask the user to open Muse settings -> Permissions -> Direct network protocols and switch other_tcp from Deny to Ask.` — enquanto o mesmo teste em Python (cliente→servidor) funciona e Python→Java também funciona. Ou seja: **o runtime está bloqueando conexões TCP brutas originadas de processos Java** (o protocolo cliente↔daemon do Gradle é TCP em loopback), e o Gradle não tem modo sem daemon. A v1.0.3 foi compilada com sucesso às 21:20 UTC do mesmo dia; o bloqueio apareceu nas tentativas a partir de 21:22 UTC. **Desbloqueio:** o usuário precisa ativar a permissão em Muse settings → Permissions → Direct network protocols → `other_tcp` de Deny para Ask; depois disso, basta rodar `./gradlew assembleDebug` (e `testDebugUnitTest`) neste projeto — o merge já está completo no código. Não há APK v1.0.4 até o build rodar.
+- **Limitações:** nada testado em aparelho; testes unitários não rodaram nesta sessão (mesmo bloqueio do Gradle); a compilação em si não foi validada — a verificação estática acima é o máximo possível sem o daemon.

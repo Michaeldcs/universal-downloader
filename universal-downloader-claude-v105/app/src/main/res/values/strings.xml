@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Universal Downloader</string>
+    <string name="app_subtitle">Baixe vídeos e extraia apenas o áudio!</string>
+    <string name="url_hint">Cole o link aqui…</string>
+    <string name="tab_home">Início</string>
+    <string name="tab_browser">Navegador</string>
+    <string name="tab_accounts">Contas</string>
+    <string name="type_video">VÍDEO</string>
+    <string name="type_audio">ÁUDIO</string>
+    <string name="download_button">BAIXAR</string>
+    <string name="recent_downloads">Downloads Recentes</string>
+    <string name="output_dir">Pasta de saída</string>
+</resources>

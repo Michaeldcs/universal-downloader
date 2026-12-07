@@ -4,81 +4,8 @@ Aplicativo Android (Kotlin + Jetpack Compose) para baixar vídeos e extrair áud
 a partir de links de várias plataformas. Funciona de verdade: identificação real do link,
 download com progresso, junção de vídeo+áudio com FFmpeg e extração de MP3.
 
-> Status: **v1.0.5 (versionCode 6)** — correção dos 4 problemas do teste no
-> celular (crash ao baixar, qualidade 320p, Facebook, tela grande). Ver a
-> seção "v1.0.5" logo abaixo; o histórico das versões anteriores segue no fim.
-
-## v1.0.5 — correções do teste no aparelho (2026-12-06)
-
-### 1. Crash ao tocar em "Baixar" (e download "sozinho" depois)
-- **Causa:** o `DownloadWorker` usa foreground service do tipo `dataSync`;
-  no Android 14+ (targetSdk 35) o `SystemForegroundService` do WorkManager
-  precisa declarar `foregroundServiceType="dataSync"` no manifesto. Sem isso
-  o `startForeground()` lança exceção **na thread principal, dentro do
-  serviço** (fora do try/catch do worker) e o processo morre. O WorkManager
-  reagendava o trabalho → ao reabrir, aparecia em 0% e depois baixava.
-- **Correções:** `AndroidManifest.xml` (serviço com o tipo); trabalho
-  *expedited* (começa na hora); `startDownload()`/`analyze()` do ViewModel
-  protegidos (erro vira aviso, nunca fecha o app); pedido da permissão de
-  notificação (Android 13+); progresso do yt-dlp chega à tela (sem aria2c) e
-  barra mostra o % mesmo sem tamanho total; progresso zera ao trocar de rota;
-  watchdog do yt-dlp não mata mais downloads saudáveis (carência inicial de
-  120 s e limite próprio para o merge).
-- `Downloader`: YouTube (googlevideo) baixado em **blocos de 10 MB** com
-  `Range` fechado e **retomada automática** quando a conexão cai.
-
-### 2. Qualidade (mínimo 720p, até 4K)
-- **Causas:** (a) NewPipe Extractor 0.25.2 sofria o "SABR" do YouTube e só
-  devolvia o progressivo 360p; (b) o filtro 720p+ era por grupo, então o 360p
-  sempre entrava; (c) as libs nativas do yt-dlp não eram extraídas do APK
-  (`extractNativeLibs=false` no AGP 8) → motor yt-dlp desabilitado; (d) o
-  FFmpeg do yt-dlp nunca era inicializado → sem merge o yt-dlp caía no 360p;
-  (e) o yt-dlp vinha primeiro e o resultado não era conferido.
-- **Correções:** NewPipe **v0.27.1**; youtubedl-android **0.18.1**
-  (Maven Central, Python novo + QuickJS) com `ffmpeg`/`aria2c` do mesmo
-  release; `jniLibs.useLegacyPackaging = true`; `FFmpeg.getInstance().init()`;
-  lista de qualidades = **todas as alturas ≥ 720p** que a fonte tem (720p,
-  1080p, 1440p, 2160p…), só caindo para a maior existente se a fonte não tiver
-  720p; padrão 1080p; nunca escolhe abaixo do pedido; áudio M4A preferido no
-  merge; ordem das rotas: streams escolhidos → yt-dlp (com conferência de
-  resolução via FFprobe) → re-extração.
-
-### 3. Facebook
-- **Causas:** pedido com User-Agent de celular e sem cabeçalhos de navegação
-  (Facebook responde 400/página vazia ou manda para m.facebook.com); chaves
-  antigas (`playable_url`); falha devolvia "precisa de login" **sem deixar o
-  yt-dlp tentar**; links `/share/` caindo no login.
-- **Correções:** Chrome desktop + cabeçalhos completos; parse de
-  `browser_native_hd_url/sd_url`, `playable_url(_quality_hd)`,
-  `progressive_urls` e do **manifesto DASH** (`manifest_xml`/`dash_manifest`,
-  com 720p/1080p vídeo-only + áudio, mesclados pelo FFmpeg); busca perto do
-  ID do vídeo; `?next=` do login e `og:url`/canonical recuperam o post real;
-  falha sempre permite o fallback para o yt-dlp.
-
-### 4. Tela inicial em uma só vista
-- Topo **fixo e compacto**: título de 1 linha (estado do extrator vira um
-  selo), campo de link com botão Colar, Vídeo/Áudio (46 dp), qualidades numa
-  linha, **Baixar** e pasta de saída numa linha. Só a parte de baixo
-  (análise, progresso, histórico) rola. Visual Liquid Glass mantido.
-- O link é analisado sozinho ao colar; **um toque em Baixar** analisa (se
-  preciso) e já baixa na qualidade escolhida (padrão 1080p).
-- Extra: "Abrir" do download concluído funciona (URI `content://`).
-
-### Verificação desta rodada
-- **Não foi possível compilar o APK aqui** (o ambiente não alcança o Google
-  Maven/Maven Central). Compile com `./gradlew assembleDebug` (o
-  `gradle-wrapper.properties` voltou a apontar para services.gradle.org).
-- Verificado com o compilador Kotlin 2.0.20 + stubs: `DirectSocialExtractor`,
-  `ShareLinkResolver`, `Downloader`, `YtDlpDownloader`, `YtDlpEngine`,
-  `MainViewModel` e a escolha de streams compilam; rodaram e passaram:
-  `YtDlpDownloaderTest` + `YtDlpEngineTest` (23), `RepositoryStreamSelectionTest`
-  (9), parser do Facebook (fixtures novas e antigas), download em blocos e
-  retomada após queda, e o fluxo "um toque baixa 1080p" do ViewModel.
-- APIs da NewPipe v0.27.1 e do youtubedl-android 0.18 conferidas no código-fonte
-  oficial. Não verificados aqui: Compose (HomeScreen/LiquidGlass), WorkManager
-  (DownloadWorker) e o comportamento real no aparelho/YouTube/Facebook ao vivo.
-- Pendência conhecida (fora dos 4 itens): o `ffmpeg-kit-min` não tem encoder
-  MP3; a conversão para MP3 depende do yt-dlp (agora funcional com o 0.18.1).
+> Status: v1.0.1 (versionCode 2) — correções dos bugs reportados em 2026-12-06,
+> ver seção "Verificação" no fim.
 
 ## Estrutura
 

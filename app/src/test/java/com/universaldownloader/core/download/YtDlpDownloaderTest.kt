@@ -49,17 +49,15 @@ class YtDlpDownloaderTest {
     }
 
     @Test
-    fun videoRequestUsesNativeDownloaderAndHeightCap() {
+    fun videoRequestUsesAria2cAndHeightCap() {
         val request = YtDlpDownloader.buildVideoRequest(
             "https://example.com/video",
             "/tmp/out/ytdlp_video.%(ext)s",
             height = 720
         )
         val command = request.buildCommand()
-        // v1.0.5: downloader nativo (o progresso do aria2c não chegava ao app).
-        assertTrue("Não deveria usar o aria2c, veio: $command", !command.contains("libaria2c.so"))
-        assertTrue("Deveria baixar fragmentos em paralelo, veio: $command", command.contains("--concurrent-fragments"))
-        assertTrue("Deveria baixar em blocos, veio: $command", command.contains("--http-chunk-size"))
+        assertTrue("Deveria usar o aria2c externo, veio: $command", command.contains("libaria2c.so"))
+        assertTrue("Deveria pedir 8 fragmentos, veio: $command", command.contains("--concurrent-fragments"))
         assertTrue("Deveria forçar IPv4, veio: $command", command.contains("-4"))
         assertTrue("Deveria usar --newline, veio: $command", command.contains("--newline"))
         assertTrue("Deveria mesclar para MP4, veio: $command", command.contains("--merge-output-format"))
@@ -69,7 +67,6 @@ class YtDlpDownloaderTest {
         val format = command[formatIndex + 1]
         assertTrue("Formato deveria limitar a 720p, veio: $format", format.contains("height<=720"))
         assertTrue("Formato deveria cair para combinado, veio: $format", format.contains("b[height<=720]"))
-        assertTrue("Formato deveria exigir no mínimo 720p primeiro, veio: $format", format.startsWith("bv*[height<=720][height>=720]+ba"))
         assertTrue("Deveria ter o template de saída", command.contains("/tmp/out/ytdlp_video.%(ext)s"))
         assertTrue("Deveria ter a URL", command.contains("https://example.com/video"))
     }
@@ -83,7 +80,7 @@ class YtDlpDownloaderTest {
         )
         val command = request.buildCommand()
         val format = command[command.indexOf("-f") + 1]
-        assertEquals("Sem altura, o seletor é o melhor disponível", "bv*+ba/b", format)
+        assertEquals("Sem altura, o seletor é o melhor disponível", "bv+ba/b", format)
     }
 
     @Test
@@ -98,7 +95,7 @@ class YtDlpDownloaderTest {
         assertTrue("Deveria converter para MP3, veio: $command", command.contains("--audio-format"))
         assertEquals("Formato deveria ser mp3", "mp3", command[command.indexOf("--audio-format") + 1])
         assertEquals("Qualidade deveria ser 192K", "192K", command[command.indexOf("--audio-quality") + 1])
-        assertTrue("Não deveria usar o aria2c, veio: $command", !command.contains("libaria2c.so"))
+        assertTrue("Deveria usar o aria2c externo, veio: $command", command.contains("libaria2c.so"))
     }
 
     @Test
@@ -172,8 +169,7 @@ class YtDlpDownloaderTest {
                     releaseLatch.countDown()
                     true
                 },
-                stallTimeoutMs = 400L,
-                initialGraceMs = 400L
+                stallTimeoutMs = 400L
             )
             try {
                 downloader.downloadVideo("https://example.com/v", dir, 720) {}

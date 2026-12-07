@@ -22,9 +22,6 @@ interface DownloadDao {
     @Query(
         "SELECT * FROM downloads " +
             "WHERE sourceUrl = :url AND type = :type AND qualityLabel = :qualityLabel " +
-            // v1.0.5: download que FALHOU ou foi CANCELADO não bloqueia
-            // uma nova tentativa ("Esse download já existe" travava tudo).
-            "AND status NOT IN ('FAILED', 'CANCELLED') " +
             "LIMIT 1"
     )
     suspend fun findDuplicate(url: String, type: String, qualityLabel: String): DownloadEntity?

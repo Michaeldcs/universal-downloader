@@ -49,21 +49,17 @@ class ShareLinkResolver(private val httpClient: OkHttpClient) {
      */
     suspend fun resolveRedirects(url: String): String = withContext(Dispatchers.IO) {
         try {
-            // v1.0.5: cabeçalhos de Chrome DESKTOP (com o UA de celular o
-            // Facebook redirecionava para m.facebook.com ou para o login).
-            val builder = Request.Builder().url(url).get()
-            for ((name, value) in DirectSocialExtractor.facebookHeaders()) builder.header(name, value)
-            httpClient.newCall(builder.build()).execute().use { response ->
-                var finalUrl = response.request.url.toString()
-                // Caiu no login com ?next=<post real>: usa o post real.
-                DirectSocialExtractor.facebookLoginNext(finalUrl)?.let { finalUrl = it }
-                finalUrl = DirectSocialExtractor.normalizeFacebookUrl(finalUrl)
-                if (finalUrl.contains("/login") || finalUrl.contains("checkpoint")) {
-                    // Login sem o post real: mantém o link original (o
-                    // extrator e o yt-dlp ainda tentam com ele).
-                    logWarn("Link de compartilhamento caiu no login: $url")
-                    return@use url
-                }
+            val request = Request.Builder()
+                .url(url)
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+                )
+                .get()
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                val finalUrl = response.request.url.toString()
                 if (finalUrl.isNotBlank() && finalUrl != url) {
                     logInfo("Link de compartilhamento resolvido: $url -> $finalUrl")
                     finalUrl

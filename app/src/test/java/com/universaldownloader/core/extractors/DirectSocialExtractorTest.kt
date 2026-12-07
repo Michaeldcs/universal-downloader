@@ -273,24 +273,6 @@ class DirectSocialExtractorTest {
         assertNull(DirectSocialExtractor.parsePinterestHtml(html))
     }
 
-    @Test
-    fun pinterest_directVideoUrlScan_findsMp4WithoutJson() {
-        // v1.0.7 — a página não traz og:video nem os JSONs videoList /
-        // video_list / videoUrls: só o arquivo .mp4 solto no HTML (com
-        // barras escapadas). A varredura direta tem que achar o de maior
-        // altura e ignorar a miniatura .jpg.
-        val html = """
-            <html><head><title>Receita [Video] | Pinterest</title></head><body>
-            <script>{"x":"https:\/\/v1.pinimg.com\/videos\/mc\/720p\/7e\/6f\/a4\/abc.mp4","y":"https://i.pinimg.com/736x/ab/cd/ef/thumb.jpg"}</script>
-            </body></html>
-        """.trimIndent()
-        val data = DirectSocialExtractor.parsePinterestHtml(html)
-        assertNotNull(data)
-        assertEquals("https://v1.pinimg.com/videos/mc/720p/7e/6f/a4/abc.mp4", data!!.videoUrl)
-        assertEquals(720, data.height)
-        assertEquals("video/mp4", data.mimeType)
-    }
-
     // ---------------------------------------------- Facebook: fixtures ---
 
     @Test
@@ -327,66 +309,6 @@ class DirectSocialExtractorTest {
     fun facebook_noPlayableUrl_returnsNull() {
         val html = "<html><head><title>Facebook — entre ou cadastre-se</title></head><body>Log in</body></html>"
         assertNull(DirectSocialExtractor.parseFacebookHtml(html))
-    }
-
-    // ------------------------------------- Facebook v1.0.5: formatos atuais ---
-
-    @Test
-    fun facebook_parsesBrowserNativeKeys() {
-        val html = """
-            <html><head><meta property="og:title" content="Reel legal | Facebook" /></head><body>
-            <script>{"videoDeliveryLegacyFields":{"id":"1234567890","browser_native_hd_url":"https:\/\/video.xx.fbcdn.net\/v\/hd.mp4?a=1\u0026b=2","browser_native_sd_url":"https:\/\/video.xx.fbcdn.net\/v\/sd.mp4"},"playable_duration_in_ms":42000}</script>
-            </body></html>
-        """.trimIndent()
-        val data = DirectSocialExtractor.parseFacebookHtml(html, "1234567890")
-        assertNotNull(data)
-        data!!
-        assertEquals("https://video.xx.fbcdn.net/v/hd.mp4?a=1&b=2", data.videoUrl)
-        assertEquals(42L, data.durationSeconds)
-        assertEquals("Reel legal", data.title)
-        assertTrue(data.formats.isNotEmpty())
-    }
-
-    @Test
-    fun facebook_parsesDashManifestWithHdQualities() {
-        val xml = "<?xml version=\"1.0\"?><MPD><Period><AdaptationSet>" +
-            "<Representation id=\"v1\" mimeType=\"video/mp4\" width=\"1920\" height=\"1080\" bandwidth=\"3000000\" FBQualityLabel=\"1080p\"><BaseURL>https://video.xx.fbcdn.net/v/1080.mp4?x=1&amp;y=2</BaseURL></Representation>" +
-            "<Representation id=\"v2\" mimeType=\"video/mp4\" width=\"1280\" height=\"720\" bandwidth=\"1500000\" FBQualityLabel=\"720p\"><BaseURL>https://video.xx.fbcdn.net/v/720.mp4</BaseURL></Representation>" +
-            "<Representation id=\"v3\" mimeType=\"video/mp4\" width=\"640\" height=\"360\" bandwidth=\"500000\" FBQualityLabel=\"360p\"><BaseURL>https://video.xx.fbcdn.net/v/360.mp4</BaseURL></Representation>" +
-            "</AdaptationSet><AdaptationSet><Representation id=\"a1\" mimeType=\"audio/mp4\" bandwidth=\"96000\"><BaseURL>https://video.xx.fbcdn.net/v/audio.mp4</BaseURL></Representation>" +
-            "</AdaptationSet></Period></MPD>"
-        // O manifesto vem como string JSON escapada dentro da página.
-        val escaped = xml.replace("\\", "\\\\").replace("\"", "\\\"")
-        val html = "<html><body><script>{\"manifest_xml\":\"$escaped\",\"browser_native_sd_url\":\"https:\\/\\/video.xx.fbcdn.net\\/v\\/sd.mp4\"}</script></body></html>"
-        val data = DirectSocialExtractor.parseFacebookHtml(html)
-        assertNotNull(data)
-        data!!
-        val labels = data.formats.map { it.qualityLabel }
-        assertTrue("Deveria oferecer 1080p, veio: $labels", "1080p" in labels)
-        assertTrue("Deveria oferecer 720p, veio: $labels", "720p" in labels)
-        assertTrue("Não deveria oferecer 360p quando há 720p+, veio: $labels", "360p" !in labels)
-        assertEquals("https://video.xx.fbcdn.net/v/1080.mp4?x=1&y=2", data.formats.first { it.qualityLabel == "1080p" }.url)
-        assertTrue(data.formats.all { it.videoOnly })
-        assertEquals(1, data.audioFormats.size)
-        assertEquals(96, data.audioFormats.first().bitrateKbps)
-    }
-
-    @Test
-    fun facebook_videoIdAndLoginNextAndNormalize() {
-        assertEquals("1183845970580621", DirectSocialExtractor.facebookVideoId("https://www.facebook.com/reel/1183845970580621/"))
-        assertEquals("123456789", DirectSocialExtractor.facebookVideoId("https://www.facebook.com/watch/?v=123456789"))
-        assertEquals("987654321", DirectSocialExtractor.facebookVideoId("https://www.facebook.com/pagina/videos/987654321/"))
-        assertEquals(
-            "https://www.facebook.com/reel/1183845970580621/",
-            DirectSocialExtractor.facebookLoginNext(
-                "https://www.facebook.com/login/?next=https%3A%2F%2Fwww.facebook.com%2Freel%2F1183845970580621%2F"
-            )
-        )
-        assertNull(DirectSocialExtractor.facebookLoginNext("https://www.facebook.com/reel/1/"))
-        assertEquals(
-            "https://www.facebook.com/watch/?v=1",
-            DirectSocialExtractor.normalizeFacebookUrl("https://m.facebook.com/watch/?v=1")
-        )
     }
 
     @Test

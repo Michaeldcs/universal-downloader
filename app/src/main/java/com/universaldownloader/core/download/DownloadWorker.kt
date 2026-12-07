@@ -176,23 +176,11 @@ class DownloadWorker(
         }
     }
 
-    /**
-     * Baixa o vídeo e devolve o MP4 final. v1.0.5 — ordem das rotas:
+    /** Baixa o vídeo (e o áudio, se for DASH video-only) e devolve o MP4 final.
      *
-     * 1. **Streams escolhidos na análise** (OkHttp): exatamente a
-     *    qualidade que o usuário escolheu na tela (ex.: 1080p vídeo-only
-     *    do YouTube + melhor áudio M4A, mesclados com o FFmpeg). É a rota
-     *    que garante a qualidade escolhida.
-     * 2. **yt-dlp** (se o motor estiver pronto): re-resolve os formatos na
-     *    hora e baixa até a altura pedida. O resultado é CONFERIDO com o
-     *    FFprobe — se vier abaixo do pedido (ex.: o yt-dlp caiu no 360p),
-     *    é descartado em vez de entregue.
-     * 3. **Re-extração** (URLs novas, caso as da análise tenham expirado):
-     *    vídeo-only na altura pedida (ou a menor acima dela; só sem isso a
-     *    maior disponível) + melhor áudio, mesclados.
-     *
-     * Antes (v1.0.3/1.0.4) o yt-dlp vinha PRIMEIRO, sem conferir a altura,
-     * e ele baixava o progressivo 360p quando não conseguia mesclar.
+     * Se o stream progressivo falhar (ex.: 360p itag 18 com 403 ou URL
+     * expirada), tenta o fallback DASH ([downloadVideoDashFallback]):
+     * re-extrai o link e baixa o melhor vídeo-only + o melhor áudio.
      */
     private suspend fun downloadVideo(
         entity: DownloadEntity,
@@ -202,208 +190,132 @@ class DownloadWorker(
     ): File {
         val videoUrl = entity.videoStreamUrl
             ?: throw IllegalStateException("URL do stream de vídeo não encontrada.")
-        val requestedHeight = entity.qualityLabel.filter { it.isDigit() }.toIntOrNull()
-
-        val errors = mutableListOf<String>()
+        val videoFile = File(tempDir, "video.tmp")
+        val outputFile = File(tempDir, "output.mp4")
 
         if (isHlsUrl(videoUrl)) {
             // HLS: o FFmpeg baixa os segmentos e remuxa para MP4.
-            // v1.0.7 — o FFmpeg pode falhar (CDN barra o UA, playlist
-            // expirou, etc.): NÃO é terminal. Cai para o yt-dlp e para a
-            // re-extração abaixo, como as outras rotas.
-            val outputFile = File(tempDir, "output.mp4")
-            val ok = runCatching {
-                engine.ffmpegProcessor.downloadHls(
-                    videoUrl, outputFile, entity.durationSeconds.takeIf { it > 0 },
-                    refererFor(entity.sourceUrl)
-                ) { percent -> reporter.report(percent) }
-            }.getOrDefault(false)
-            if (ok && outputFile.exists()) return outputFile
-            android.util.Log.w("DownloadWorker", "HLS via FFmpeg falhou; tentando yt-dlp/re-extração.")
-            errors += "HLS/FFmpeg: falha ao baixar o stream"
-            reporter.reset()
-        } else {
-            // 1) Streams escolhidos na análise.
-            try {
-                return downloadChosenStreams(entity, videoUrl, tempDir, engine, reporter)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                android.util.Log.w("DownloadWorker", "Download direto falhou; tentando o yt-dlp.", t)
-                errors += "direto: ${t.message ?: t.javaClass.simpleName}"
-                reporter.reset()
-            }
+            val ok = engine.ffmpegProcessor.downloadHls(
+                videoUrl, outputFile, entity.durationSeconds.takeIf { it > 0 }
+            ) { percent -> reporter.report(percent) }
+            if (!ok || !outputFile.exists()) throw IllegalStateException("Falha ao baixar o stream (HLS).")
+            return outputFile
         }
 
-        // 2) yt-dlp (re-resolve os formatos na hora), com conferência da altura.
+        // v1.0.3 — rota PREFERIDA quando o yt-dlp está Ready: o yt-dlp
+        // re-resolve os formatos da página e baixa com o aria2c
+        // (multi-conexão, retomada de fragmentos), mesclando vídeo+áudio
+        // com o FFmpeg embutido (receita do Seal). Qualquer falha aqui
+        // cai para o caminho OkHttp abaixo (stream progressivo -> DASH).
         if (engine.ytDlpEngine.state.value is com.universaldownloader.core.extractors.YtDlpEngine.State.Ready) {
-            try {
-                val ytdlpDir = File(tempDir, "ytdlp").apply { mkdirs() }
-                // O yt-dlp reporta vídeo 0–100% e depois áudio 0–100%: a
-                // barra só anda para a frente (nunca volta para 0).
-                var shown = 0
-                val file = engine.ytDlpDownloader.downloadVideo(entity.sourceUrl, ytdlpDir, requestedHeight) { percent ->
-                    val value = percent * 95 / 100
-                    if (value > shown) {
-                        shown = value
-                        reporter.report(value)
-                    }
+            val height = entity.qualityLabel.filter { it.isDigit() }.toIntOrNull()
+            val ytdlpFile = runCatching {
+                engine.ytDlpDownloader.downloadVideo(entity.sourceUrl, tempDir, height) { percent ->
+                    reporter.report(percent * 90 / 100)
                 }
-                ensureQuality(file, requestedHeight, engine)
-                return file
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                android.util.Log.w("DownloadWorker", "Download via yt-dlp falhou; tentando re-extração.", t)
-                errors += "yt-dlp: ${t.message ?: t.javaClass.simpleName}"
-                reporter.reset()
+            }.onFailure { t ->
+                android.util.Log.w(
+                    "DownloadWorker",
+                    "Download via yt-dlp falhou; tentando o caminho direto (OkHttp).",
+                    t
+                )
+            }.getOrNull()
+            if (ytdlpFile != null && ytdlpFile.exists() && ytdlpFile.length() > 0) {
+                return ytdlpFile
             }
         }
 
-        // 3) Re-extração com URLs novas.
+        val needsAudio = entity.videoOnly && entity.audioStreamUrl != null
+        val videoWeight = if (needsAudio) 60 else 90
         try {
-            return downloadVideoReExtracted(entity, requestedHeight, tempDir, engine, reporter)
+            val videoOutcome = engine.downloader.download(videoUrl, videoFile) { downloaded, total ->
+                val percent = percentOf(downloaded, total, videoWeight)
+                reporter.report(percent, downloaded, total)
+            }
+            if (videoOutcome.restartedFromScratch) {
+                android.util.Log.i("DownloadWorker", "Servidor não aceitou retomada; download recomeçou do zero.")
+            }
+
+            if (!needsAudio) return videoFile
+
+            val audioFile = File(tempDir, "audio.tmp")
+            engine.downloader.download(entity.audioStreamUrl!!, audioFile) { downloaded, total ->
+                val percent = 60 + percentOf(downloaded, total, 30)
+                reporter.report(percent, downloaded, total)
+            }
+            val merged = engine.ffmpegProcessor.mergeVideoAudio(
+                videoFile, audioFile, outputFile, entity.durationSeconds.takeIf { it > 0 }
+            ) { percent -> reporter.report(90 + (percent * 10 / 100)) }
+            if (!merged || !outputFile.exists()) {
+                throw IllegalStateException("Falha ao mesclar vídeo e áudio.")
+            }
+            return outputFile
         } catch (e: CancellationException) {
             throw e
-        } catch (t: Throwable) {
-            errors += "re-extração: ${t.message ?: t.javaClass.simpleName}"
-            throw IllegalStateException(
-                "Não foi possível baixar o vídeo. " + errors.joinToString(" | ").take(280),
-                t
+        } catch (original: Throwable) {
+            // O stream progressivo falhou (403, URL expirada, erro de rede
+            // ou falha no merge): tenta o fallback DASH com URLs novas.
+            android.util.Log.w(
+                "DownloadWorker",
+                "Download progressivo falhou; tentando fallback DASH.",
+                original
             )
+            return downloadVideoDashFallback(entity, tempDir, engine, reporter, original)
         }
     }
 
-    /** Rota 1: baixa o(s) stream(s) guardados na análise e mescla se preciso. */
-    private suspend fun downloadChosenStreams(
+    /**
+     * Fallback DASH: re-extrai [entity.sourceUrl] e baixa o melhor
+     * vídeo-only + o melhor áudio devolvidos pela re-extração (nunca
+     * inventa formatos), mesclando com o FFmpeg. Se o fallback também
+     * falhar, lança o erro ORIGINAL, com a causa do fallback na mensagem.
+     */
+    private suspend fun downloadVideoDashFallback(
         entity: DownloadEntity,
-        videoUrl: String,
         tempDir: File,
         engine: RepositoryProvider.EngineComponents,
-        reporter: ProgressReporter
+        reporter: ProgressReporter,
+        originalError: Throwable
     ): File {
-        val audioUrl = entity.audioStreamUrl.takeIf { entity.videoOnly }
-        if (entity.videoOnly && audioUrl == null) {
-            throw IllegalStateException("Vídeo sem áudio e nenhum stream de áudio para mesclar.")
-        }
-        return downloadAndMerge(
-            videoUrl = videoUrl,
-            audioUrl = audioUrl,
-            prefix = "direct",
-            tempDir = tempDir,
-            durationSeconds = entity.durationSeconds,
-            engine = engine,
-            reporter = reporter
-        )
-    }
+        try {
+            val result = engine.registry.extract(entity.sourceUrl)
+            val info = (result as? ExtractionResult.Success)?.info
+                ?: throw IllegalStateException(
+                    "Re-extração não devolveu formatos" +
+                        ((result as? ExtractionResult.Failure)?.message?.let { ": $it" } ?: ".")
+                )
+            val bestVideo = info.videoFormats.filter { it.videoOnly }.maxByOrNull { it.height }
+                ?: throw IllegalStateException("Re-extração não devolveu nenhum formato vídeo-only.")
+            val bestAudio = info.audioFormats.maxByOrNull { it.bitrateKbps }
+                ?: throw IllegalStateException("Re-extração não devolveu nenhum formato de áudio.")
 
-    /**
-     * Rota 3: re-extrai [DownloadEntity.sourceUrl] e baixa a altura pedida
-     * (ou a menor acima; só sem isso a maior disponível). Prefere vídeo-only
-     * + áudio (DASH); sem áudio separado, usa o progressivo.
-     */
-    private suspend fun downloadVideoReExtracted(
-        entity: DownloadEntity,
-        requestedHeight: Int?,
-        tempDir: File,
-        engine: RepositoryProvider.EngineComponents,
-        reporter: ProgressReporter
-    ): File {
-        val result = engine.registry.extract(entity.sourceUrl)
-        val info = (result as? ExtractionResult.Success)?.info
-            ?: throw IllegalStateException(
-                "a re-extração não devolveu formatos" +
-                    ((result as? ExtractionResult.Failure)?.message?.let { ": $it" } ?: ".")
-            )
-        val audio = com.universaldownloader.core.RepositoryImpl.bestAudioForMerge(info.audioFormats)
-        val candidates = if (audio != null) info.videoFormats else info.videoFormats.filter { !it.videoOnly }
-        val video = pickHeight(candidates, requestedHeight)
-            ?: throw IllegalStateException("a re-extração não devolveu nenhum formato de vídeo utilizável.")
-        return downloadAndMerge(
-            videoUrl = video.url,
-            audioUrl = if (video.videoOnly) audio?.url else null,
-            prefix = "reextract",
-            tempDir = tempDir,
-            durationSeconds = entity.durationSeconds,
-            engine = engine,
-            reporter = reporter
-        )
-    }
-
-    /** Altura pedida exata; senão a menor acima; senão a maior disponível. */
-    private fun pickHeight(
-        formats: List<com.universaldownloader.core.model.VideoFormat>,
-        requestedHeight: Int?
-    ): com.universaldownloader.core.model.VideoFormat? {
-        if (formats.isEmpty()) return null
-        if (requestedHeight == null) return formats.maxByOrNull { it.height }
-        return formats.filter { it.height == requestedHeight }.let { exact ->
-            exact.firstOrNull { it.videoOnly } ?: exact.firstOrNull()
-        }
-            ?: formats.filter { it.height > requestedHeight }.minByOrNull { it.height }
-            ?: formats.maxByOrNull { it.height }
-    }
-
-    /**
-     * Baixa vídeo (e áudio, se houver) por OkHttp e mescla com o FFmpeg.
-     * Progresso: vídeo 0–70% (ou 0–95% sem áudio), áudio 70–90%, merge 90–100%.
-     */
-    private suspend fun downloadAndMerge(
-        videoUrl: String,
-        audioUrl: String?,
-        prefix: String,
-        tempDir: File,
-        durationSeconds: Long,
-        engine: RepositoryProvider.EngineComponents,
-        reporter: ProgressReporter
-    ): File {
-        val videoFile = File(tempDir, "${prefix}_video.tmp")
-        val videoWeight = if (audioUrl != null) 70 else 95
-        engine.downloader.download(videoUrl, videoFile) { downloaded, total ->
-            reporter.report(percentOf(downloaded, total, videoWeight), downloaded, total)
-        }
-        if (!videoFile.exists() || videoFile.length() <= 0L) {
-            throw IllegalStateException("o servidor não enviou nenhum dado de vídeo.")
-        }
-        if (audioUrl == null) return videoFile
-
-        val audioFile = File(tempDir, "${prefix}_audio.tmp")
-        engine.downloader.download(audioUrl, audioFile) { downloaded, total ->
-            reporter.report(70 + percentOf(downloaded, total, 20), downloaded, total)
-        }
-        val outputFile = File(tempDir, "${prefix}_output.mp4")
-        val merged = engine.ffmpegProcessor.mergeVideoAudio(
-            videoFile, audioFile, outputFile, durationSeconds.takeIf { it > 0 }
-        ) { percent -> reporter.report(90 + (percent * 10 / 100)) }
-        if (!merged || !outputFile.exists() || outputFile.length() <= 0L) {
-            throw IllegalStateException("falha ao mesclar vídeo e áudio.")
-        }
-        // Libera espaço: os streams separados não são mais necessários.
-        videoFile.delete()
-        audioFile.delete()
-        return outputFile
-    }
-
-    /**
-     * Confere a resolução real do arquivo (FFprobe). Rejeita quando ela
-     * está claramente abaixo do pedido: o lado MAIOR do quadro precisa ter
-     * pelo menos 4/3 da altura pedida (720p → ≥ 960 px; 1080p → ≥ 1440 px).
-     * Assim um 360p (640×360) entregue no lugar de 720p é recusado, mas
-     * vídeos verticais (1080×1920) e ultrawide (1920×804) passam. Se o
-     * FFprobe não conseguir ler, não rejeita (não inventa um erro).
-     */
-    private suspend fun ensureQuality(
-        file: File,
-        requestedHeight: Int?,
-        engine: RepositoryProvider.EngineComponents
-    ) {
-        if (requestedHeight == null || requestedHeight <= 0) return
-        val size = engine.ffmpegProcessor.probeVideoSize(file) ?: return
-        val longSide = maxOf(size.first, size.second)
-        if (longSide * 3 < requestedHeight * 4) {
-            file.delete()
+            val dashVideoFile = File(tempDir, "dash_video.tmp")
+            val dashAudioFile = File(tempDir, "dash_audio.tmp")
+            val dashOutput = File(tempDir, "dash_output.mp4")
+            engine.downloader.download(bestVideo.url, dashVideoFile) { downloaded, total ->
+                val percent = percentOf(downloaded, total, 60)
+                reporter.report(percent, downloaded, total)
+            }
+            engine.downloader.download(bestAudio.url, dashAudioFile) { downloaded, total ->
+                val percent = 60 + percentOf(downloaded, total, 30)
+                reporter.report(percent, downloaded, total)
+            }
+            val merged = engine.ffmpegProcessor.mergeVideoAudio(
+                dashVideoFile, dashAudioFile, dashOutput, entity.durationSeconds.takeIf { it > 0 }
+            ) { percent -> reporter.report(90 + (percent * 10 / 100)) }
+            if (!merged || !dashOutput.exists()) {
+                throw IllegalStateException("Fallback DASH: falha ao mesclar vídeo e áudio.")
+            }
+            return dashOutput
+        } catch (e: CancellationException) {
+            throw e
+        } catch (fallbackError: Throwable) {
             throw IllegalStateException(
-                "o arquivo veio em ${size.first}x${size.second}, abaixo de ${requestedHeight}p."
+                "Download do vídeo falhou " +
+                    "(${originalError.message ?: originalError.javaClass.simpleName}); " +
+                    "o fallback DASH também falhou: " +
+                    (fallbackError.message ?: fallbackError.javaClass.simpleName) + ".",
+                originalError
             )
         }
     }
@@ -425,7 +337,6 @@ class DownloadWorker(
                     reporter.report(percent)
                 }
             }.onFailure { t ->
-                if (t is CancellationException) throw t
                 android.util.Log.w(
                     "DownloadWorker",
                     "Download de áudio via yt-dlp falhou; tentando o caminho direto (OkHttp).",
@@ -435,7 +346,6 @@ class DownloadWorker(
             if (ytdlpFile != null && ytdlpFile.exists() && ytdlpFile.length() > 0) {
                 return ytdlpFile
             }
-            reporter.reset()
         }
 
         val sourceUrl = entity.audioStreamUrl ?: entity.videoStreamUrl
@@ -515,26 +425,8 @@ class DownloadWorker(
     }
 
     private fun isHlsUrl(url: String): Boolean {
-        val lower = url.lowercase()
-        val path = lower.substringBefore("?")
-        return path.contains(".m3u8") || path.contains("hls_playlist") || path.contains("/manifest/hls")
-    }
-
-    /**
-     * Origem da página para o Referer do FFmpeg no download HLS (v1.0.7):
-     * alguns CDNs (ex.: video.twimg.com do X) exigem o Referer da
-     * plataforma. Null = o FFmpeg não manda Referer.
-     */
-    private fun refererFor(sourceUrl: String): String? {
-        val host = runCatching { java.net.URL(sourceUrl).host.lowercase() }.getOrNull()
-            ?: return null
-        return when {
-            host.contains("x.com") || host.contains("twitter") -> "https://x.com/"
-            host.contains("facebook") || host.contains("fb.watch") -> "https://www.facebook.com/"
-            host.contains("pinterest") || host.contains("pin.it") -> "https://www.pinterest.com/"
-            host.contains("vimeo") -> "https://vimeo.com/"
-            else -> null
-        }
+        val lower = url.substringBefore("?").lowercase()
+        return lower.endsWith(".m3u8") || lower.contains(".m3u8")
     }
 
     /** % de uma fase: downloaded/total mapeado para 0..[weight]. Sem total, devolve 0. */
@@ -587,19 +479,6 @@ class DownloadWorker(
 
         /** Bytes novos que forçam um reporte mesmo sem mudança de %. */
         private val minBytesDelta = 256 * 1024L
-
-        /**
-         * v1.0.5: zera o progresso ao trocar de rota (direto → yt-dlp →
-         * re-extração), para a barra não ficar presa no valor da rota que
-         * falhou e os bytes/total antigos não confundirem a tela.
-         */
-        suspend fun reset() {
-            lastPercent = -1
-            lastReportMs = 0L
-            lastDownloadedBytes = -1L
-            val entity = dao.getById(downloadId) ?: return
-            dao.update(entity.copy(progress = 0, downloadedBytes = 0L, totalBytes = 0L))
-        }
 
         suspend fun report(percent: Int, downloadedBytes: Long? = null, totalBytes: Long? = null) {
             val now = System.currentTimeMillis()

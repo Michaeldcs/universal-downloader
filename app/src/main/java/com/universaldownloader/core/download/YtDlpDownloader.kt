@@ -21,14 +21,6 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
 /**
- * v1.0.5 — MUDANÇAS: (1) não usa mais o aria2c (o progresso dele não
- * chegava ao app: barra parada em 0 e watchdog matando o download); usa o
- * downloader nativo do yt-dlp com fragmentos paralelos e blocos de 10 MB;
- * (2) seletor de formato que exige no mínimo min(pedida, 720p) antes de
- * aceitar qualquer coisa menor; (3) watchdog com carência inicial e limite
- * próprio para a fase de merge. O texto abaixo descreve a versão v1.0.3 e
- * fica como histórico (as menções ao aria2c não valem mais).
- *
  * Download pela rota do yt-dlp + aria2c — a receita do Seal 1.13.1
  * (`relatorio-seal-universal-downloader.md`), reimplementada aqui com
  * código próprio (nada copiado do Seal; a mecânica observada foi: o
@@ -85,9 +77,7 @@ class YtDlpDownloader(
         { request, processId, callback -> YoutubeDL.execute(request, processId, callback) },
     private val destroyBlock: (String) -> Boolean =
         { processId -> YoutubeDL.destroyProcessById(processId) },
-    private val stallTimeoutMs: Long = DEFAULT_STALL_TIMEOUT_MS,
-    private val initialGraceMs: Long = maxOf(DEFAULT_INITIAL_GRACE_MS, stallTimeoutMs),
-    private val mergeTimeoutMs: Long = maxOf(DEFAULT_MERGE_TIMEOUT_MS, stallTimeoutMs)
+    private val stallTimeoutMs: Long = DEFAULT_STALL_TIMEOUT_MS
 ) {
 
     /**
@@ -150,24 +140,10 @@ class YtDlpDownloader(
         }
 
         coroutineScope {
-            // v1.0.5 — o watchdog matava downloads SAUDÁVEIS:
-            // (a) antes do 1º progresso o yt-dlp ainda está abrindo o Python
-            //     e resolvendo a página (YouTube com desafio JS pode passar
-            //     de 30s) — agora a carência inicial é [initialGraceMs];
-            // (b) depois de 100% o FFmpeg está MESCLANDO e não imprime
-            //     progresso — com 30s de limite, um 1080p/4K grande era
-            //     morto no meio do merge. Agora, a partir de 99%, o limite
-            //     passa a ser [mergeTimeoutMs].
             val watchdog = launch {
                 while (isActive) {
                     delay(WATCHDOG_CHECK_INTERVAL_MS)
-                    val percent = lastPercent.get()
-                    val limitMs = when {
-                        percent < 0L -> initialGraceMs
-                        percent >= 99L -> mergeTimeoutMs
-                        else -> stallTimeoutMs
-                    }
-                    if (System.nanoTime() - lastProgressAtNanos.get() > limitMs * 1_000_000L) {
+                    if (System.nanoTime() - lastProgressAtNanos.get() > stallTimeoutMs * 1_000_000L) {
                         stalled.set(true)
                         runCatching { destroyBlock(processId) }
                         break
@@ -218,13 +194,7 @@ class YtDlpDownloader(
 
     companion object {
         /** ms sem progresso antes de abortar como travado (igual ao Downloader). */
-        const val DEFAULT_STALL_TIMEOUT_MS = 60_000L
-
-        /** Carência antes do 1º progresso (Python + extração da página). */
-        const val DEFAULT_INITIAL_GRACE_MS = 120_000L
-
-        /** Limite sem saída depois de 99% (merge/conversão do FFmpeg). */
-        const val DEFAULT_MERGE_TIMEOUT_MS = 15 * 60_000L
+        const val DEFAULT_STALL_TIMEOUT_MS = 30_000L
 
         private const val WATCHDOG_CHECK_INTERVAL_MS = 1_000L
         private const val VIDEO_PREFIX = "ytdlp_video"
@@ -251,23 +221,18 @@ class YtDlpDownloader(
          * - `--socket-timeout 30`, `--no-playlist`: robustez.
          */
         fun buildVideoRequest(pageUrl: String, outputTemplate: String, height: Int?): YoutubeDLRequest {
+            val format = if (height != null && height > 0) {
+                "bv[height<=$height]+ba/b[height<=$height]"
+            } else {
+                "bv+ba/b"
+            }
             return YoutubeDLRequest(pageUrl).apply {
-                addOption("-f", videoFormatSelector(height))
-                // Entre formatos válidos, prefere a maior resolução e, na
-                // mesma resolução, H.264/AAC (MP4 que toca em qualquer lugar).
-                addOption("-S", "res,vcodec:h264,acodec:m4a")
+                addOption("-f", format)
                 addOption("--merge-output-format", "mp4")
                 addOption("--remux-video", "mp4")
-                // v1.0.5: downloader NATIVO do yt-dlp (sem aria2c). Com o
-                // aria2c o progresso não chegava ao app (as linhas dele
-                // não seguem o formato "[download] XX%"), a barra ficava
-                // em 0 e o watchdog matava o download. O nativo baixa os
-                // fragmentos em paralelo e em blocos de 10 MB (o YouTube
-                // estrangula pedidos grandes sem Range).
-                addOption("--concurrent-fragments", 4)
-                addOption("--http-chunk-size", "10M")
-                addOption("-R", 5)
-                addOption("--fragment-retries", 10)
+                addOption("--downloader", "libaria2c.so")
+                addOption("--external-downloader-args", "aria2c:--summary-interval=1")
+                addOption("--concurrent-fragments", 8)
                 addOption("-4")
                 addOption("--newline")
                 addOption("--no-mtime")
@@ -276,21 +241,6 @@ class YtDlpDownloader(
                 addOption("--no-playlist")
                 addOption("-o", outputTemplate)
             }
-        }
-
-        /**
-         * Seletor de formato: o melhor vídeo ATÉ a altura pedida, mas nunca
-         * abaixo de min(pedida, 720) se existir — `bv*[height<=H][height>=L]`
-         * + melhor áudio; depois o combinado na mesma faixa; e, por último
-         * (fonte que realmente não tem 720p), o melhor até H. O worker
-         * ainda confere o arquivo final com o FFprobe.
-         */
-        fun videoFormatSelector(height: Int?): String {
-            if (height == null || height <= 0) return "bv*+ba/b"
-            val low = minOf(height, 720)
-            return "bv*[height<=$height][height>=$low]+ba/" +
-                "b[height<=$height][height>=$low]/" +
-                "bv*[height<=$height]+ba/b[height<=$height]"
         }
 
         /**
@@ -303,9 +253,9 @@ class YtDlpDownloader(
                 addOption("-x")
                 addOption("--audio-format", "mp3")
                 addOption("--audio-quality", "${bitrateKbps}K")
-                addOption("--concurrent-fragments", 4)
-                addOption("--http-chunk-size", "10M")
-                addOption("-R", 5)
+                addOption("--downloader", "libaria2c.so")
+                addOption("--external-downloader-args", "aria2c:--summary-interval=1")
+                addOption("--concurrent-fragments", 8)
                 addOption("-4")
                 addOption("--newline")
                 addOption("--no-mtime")
