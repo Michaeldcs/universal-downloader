@@ -32,7 +32,6 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -79,7 +78,6 @@ import com.universaldownloader.core.model.DownloadStatus
 import com.universaldownloader.core.model.DownloadType
 import com.universaldownloader.core.model.VideoInfo
 import com.universaldownloader.ui.glass.GlassChip
-import com.universaldownloader.ui.glass.GlassOutlineButton
 import com.universaldownloader.ui.glass.GlassSegmentedControl
 import com.universaldownloader.ui.glass.GlassSurface
 import com.universaldownloader.ui.glass.PillButton
@@ -105,7 +103,6 @@ import java.io.File
 fun HomeScreen(
     viewModel: MainViewModel,
     repository: DownloadRepository,
-    onNavigateToAccounts: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -335,10 +332,8 @@ fun HomeScreen(
                     is AnalysisState.Ready -> VideoPreviewCard(info = analysis.info)
                     is AnalysisState.Error -> ErrorCard(
                         message = analysis.message,
-                        needsLogin = analysis.needsLogin,
                         canRetry = analysis.canRetry,
-                        onRetry = { viewModel.retryAnalysis() },
-                        onNavigateToAccounts = onNavigateToAccounts
+                        onRetry = { viewModel.retryAnalysis() }
                     )
                     else -> Unit
                 }
@@ -566,14 +561,12 @@ private fun VideoPreviewCard(info: VideoInfo) {
     }
 }
 
-/** Erro da análise, com atalho para a aba Contas quando precisa de login e "Tentar novamente" quando vale a pena. */
+/** Erro da análise, com "Tentar novamente" quando vale a pena (v1.0.10: sem atalho de conta — o app não tem contas). */
 @Composable
 private fun ErrorCard(
     message: String,
-    needsLogin: Boolean,
     canRetry: Boolean,
-    onRetry: () -> Unit,
-    onNavigateToAccounts: () -> Unit
+    onRetry: () -> Unit
 ) {
     GlassSurface(
         modifier = Modifier.fillMaxWidth(),
@@ -598,13 +591,6 @@ private fun ErrorCard(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (canRetry) {
                     PillButton(text = "Tentar novamente", onClick = onRetry, small = true)
-                }
-                if (needsLogin) {
-                    GlassOutlineButton(
-                        text = "Conectar conta",
-                        icon = Icons.Default.Lock,
-                        onClick = onNavigateToAccounts
-                    )
                 }
             }
         }

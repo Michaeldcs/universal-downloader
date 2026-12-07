@@ -14,20 +14,30 @@ import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import java.io.File
 
 /**
- * v1.0.9 — bot-check do YouTube ("Sign in to confirm you're not a bot"):
- * NUNCA vira "exige login"; o yt-dlp troca o cliente do player
- * (android,web → android → web → padrão) na análise e no download.
+ * v1.0.9 → v1.0.10 — YouTube bot-check, ANONYMOUS ONLY:
+ * - never mapped to "requires login";
+ * - yt-dlp's default clients first (no --extractor-args), then only
+ *   PO-token-free clients; android/web are never forced;
+ * - a retry never repeats the identical request; bounded, no loop.
  */
 class YouTubeBotCheckTest {
 
     private val botCheckRaw =
-        "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you’re not a bot. " +
+        "ERROR: [youtube] nmhYX5IeJDk: Sign in to confirm you’re not a bot. " +
             "Use --cookies-from-browser or --cookies for the authentication."
+
+    @Before
+    fun reset() {
+        YouTubeBotCheck.clearMemory()
+        YouTubeBotCheck.now = { System.currentTimeMillis() }
+    }
 
     @After
     fun clear() = YouTubeBotCheck.clearMemory()
@@ -49,14 +59,36 @@ class YouTubeBotCheckTest {
     }
 
     @Test
-    fun clientOrderAndMemory() {
-        assertEquals(listOf("android,web", "android", "web", null), YouTubeBotCheck.CLIENT_ATTEMPTS)
-        assertEquals("youtube:player_client=android,web", YouTubeBotCheck.extractorArgs("android,web"))
-        val url = "https://www.youtube.com/watch?v=abc"
-        YouTubeBotCheck.remember(url, "web")
-        assertEquals(listOf("web", "android,web", "android", null), YouTubeBotCheck.attemptsFor(url))
-        assertTrue(YouTubeBotCheck.isYouTubeUrl("https://youtu.be/abc"))
-        assertFalse(YouTubeBotCheck.isYouTubeUrl("https://x.com/a/status/1"))
+    fun clientOrderStartsWithYtDlpDefaultAndNeverForcesPoTokenClients() {
+        assertEquals(listOf(null, "tv", "visionos", "tv_downgraded"), YouTubeBotCheck.CLIENT_ATTEMPTS)
+        val forced = YouTubeBotCheck.CLIENT_ATTEMPTS.filterNotNull().flatMap { it.split(",") }
+        assertTrue(
+            "Nenhum cliente que exige PO token (android/web/ios/mweb…) pode ser forçado: $forced",
+            forced.none { it in YouTubeBotCheck.PO_TOKEN_CLIENTS }
+        )
+        assertEquals("youtube:player_client=tv", YouTubeBotCheck.extractorArgs("tv"))
+    }
+
+    @Test
+    fun rotationAndMemory() {
+        val url = "https://youtu.be/nmhYX5IeJDk"
+        assertEquals(YouTubeBotCheck.CLIENT_ATTEMPTS, YouTubeBotCheck.attemptsFor(url))
+        YouTubeBotCheck.recordBotCheckRound(url)
+        assertEquals(listOf("tv", "visionos", "tv_downgraded", null), YouTubeBotCheck.attemptsFor(url))
+        YouTubeBotCheck.remember(url, "visionos")
+        assertEquals("Cliente que funcionou vai primeiro", "visionos", YouTubeBotCheck.attemptsFor(url).first())
+        assertEquals("Sucesso zera as rodadas", 0, YouTubeBotCheck.roundsFor(url))
+    }
+
+    @Test
+    fun roundsExpireAfterWindow() {
+        var clock = 1_000_000L
+        YouTubeBotCheck.now = { clock }
+        val url = "https://youtu.be/nmhYX5IeJDk"
+        repeat(YouTubeBotCheck.MAX_ROUNDS) { YouTubeBotCheck.recordBotCheckRound(url) }
+        assertTrue(YouTubeBotCheck.isExhausted(url))
+        clock += YouTubeBotCheck.ROUND_WINDOW_MS + 1
+        assertFalse("Depois da janela dá para tentar de novo", YouTubeBotCheck.isExhausted(url))
     }
 
     // ------------------------------------------------- análise (SocialExtractor)
@@ -84,26 +116,25 @@ class YouTubeBotCheckTest {
         engine
     }
 
-    private fun clientsOf(request: YoutubeDLRequest): String? {
-        val command = request.buildCommand()
+    private fun clientsOf(command: List<String>): String? {
         val index = command.indexOf("--extractor-args")
         return if (index >= 0) command[index + 1] else null
     }
 
+    private fun extractor(engine: YtDlpEngine, block: (YoutubeDLRequest) -> com.yausername.youtubedl_android.mapper.VideoInfo) =
+        SocialExtractor(fakeContext(), OkHttpClient(), engine, infoBlock = block, botCheckRetryDelayMs = 0L)
+
     @Test
-    fun analysisTriesAndroidFirstThenNextClientOnBotCheck() = runBlocking {
+    fun analysisUsesDefaultClientFirstThenNextClientOnBotCheck() = runBlocking {
         val seen = mutableListOf<String?>()
-        val extractor = SocialExtractor(fakeContext(), OkHttpClient(), readyEngine()) { request ->
-            seen += clientsOf(request)
+        val ex = extractor(readyEngine()) { request ->
+            seen += clientsOf(request.buildCommand())
             if (seen.size == 1) throw YoutubeDLException(botCheckRaw)
             // 2º cliente passa do bot-check e cai num erro comum: o laço para.
             throw YoutubeDLException("ERROR: [youtube] abc: Unsupported URL")
         }
-        val result = extractor.extract("https://www.youtube.com/watch?v=abc")
-        assertEquals(
-            listOf("youtube:player_client=android,web", "youtube:player_client=android"),
-            seen
-        )
+        val result = ex.extract("https://www.youtube.com/watch?v=abc")
+        assertEquals(listOf(null, "youtube:player_client=tv"), seen)
         val failure = result as ExtractionResult.Failure
         assertFalse("Não é bot-check: ${failure.message}", failure.message == YouTubeBotCheck.BOT_CHECK_MESSAGE)
     }
@@ -111,40 +142,68 @@ class YouTubeBotCheckTest {
     @Test
     fun publicVideoBlockedByBotCheckIsTransientNotLogin() = runBlocking {
         val seen = mutableListOf<String?>()
-        val extractor = SocialExtractor(fakeContext(), OkHttpClient(), readyEngine()) { request ->
-            seen += clientsOf(request)
+        val ex = extractor(readyEngine()) { request ->
+            seen += clientsOf(request.buildCommand())
             throw YoutubeDLException(botCheckRaw)
         }
-        val result = extractor.extract("https://www.youtube.com/watch?v=abc")
-        val failure = result as ExtractionResult.Failure
+        val failure = ex.extract("https://youtu.be/nmhYX5IeJDk") as ExtractionResult.Failure
         assertFalse("Bot-check NUNCA é needsLogin", failure.needsLogin)
-        assertTrue("Bot-check é transitório", failure.canRetry)
+        assertTrue("1ª rodada: ainda oferece Tentar novamente", failure.canRetry)
         assertTrue("Fallback (NewPipe) ainda pode tentar", failure.canFallback)
         assertEquals(YouTubeBotCheck.BOT_CHECK_MESSAGE, failure.message)
         assertFalse(failure.message.contains("exige login"))
-        assertTrue("Tentou os 4 clientes (o último é o padrão, sem extractor-args)", seen.take(4) == listOf(
-            "youtube:player_client=android,web", "youtube:player_client=android",
-            "youtube:player_client=web", null
-        ))
+        assertEquals("Cada cliente uma vez, sem repetir", 4, seen.size)
+        assertEquals(seen.size, seen.toSet().size)
+    }
+
+    /** (v) Tentar novamente MUDA a requisição e para depois de MAX_ROUNDS. */
+    @Test
+    fun retryChangesClientAndStopsAfterMaxRounds() = runBlocking {
+        val firstOfEachRound = mutableListOf<String?>()
+        val roundRequests = mutableListOf<MutableList<List<String>>>()
+        val ex = extractor(readyEngine()) { request ->
+            val command = request.buildCommand()
+            if (roundRequests.isEmpty() || roundRequests.last().size == YouTubeBotCheck.CLIENT_ATTEMPTS.size) {
+                roundRequests += mutableListOf<List<String>>()
+                firstOfEachRound += clientsOf(command)
+            }
+            roundRequests.last() += command
+            throw YoutubeDLException(botCheckRaw)
+        }
+        val url = "https://youtu.be/nmhYX5IeJDk"
+        val results = (1..YouTubeBotCheck.MAX_ROUNDS).map { ex.extract(url) as ExtractionResult.Failure }
+        assertEquals(YouTubeBotCheck.MAX_ROUNDS, roundRequests.size)
+        assertNotEquals("A 2ª tentativa começa com OUTRO cliente", firstOfEachRound[0], firstOfEachRound[1])
+        assertNotEquals("A 3ª também", firstOfEachRound[1], firstOfEachRound[2])
+        assertNotEquals(
+            "Tentar novamente nunca repete a requisição idêntica",
+            roundRequests[0].first(), roundRequests[1].first()
+        )
+        assertTrue(results.dropLast(1).all { it.canRetry })
+        val last = results.last()
+        assertFalse("Depois de ${YouTubeBotCheck.MAX_ROUNDS} rodadas, sem loop: não oferece mais retry", last.canRetry)
+        assertEquals(YouTubeBotCheck.BOT_CHECK_EXHAUSTED_MESSAGE, last.message)
+        assertFalse(last.needsLogin)
     }
 
     @Test
-    fun privateVideoStillNeedsLogin() = runBlocking {
-        val extractor = SocialExtractor(fakeContext(), OkHttpClient(), readyEngine()) {
+    fun privateVideoStillNeedsLoginMessage() = runBlocking {
+        val ex = extractor(readyEngine()) {
             throw YoutubeDLException("ERROR: [youtube] abc: Private video. Sign in if you've been granted access to this video")
         }
-        val failure = extractor.extract("https://www.youtube.com/watch?v=abc") as ExtractionResult.Failure
+        val failure = ex.extract("https://www.youtube.com/watch?v=abc") as ExtractionResult.Failure
         assertTrue(failure.needsLogin)
+        assertTrue(failure.message.contains("só baixa vídeos públicos"))
     }
 
     @Test
     fun nonYouTubeUrlHasNoExtractorArgs() = runBlocking {
         val seen = mutableListOf<String?>()
-        val extractor = SocialExtractor(fakeContext(), OkHttpClient(), readyEngine()) { request ->
-            seen += clientsOf(request)
+        val ex = extractor(readyEngine()) { request ->
+            seen += clientsOf(request.buildCommand())
             throw YoutubeDLException("ERROR: Unsupported URL")
         }
-        extractor.extract("https://www.tiktok.com/@u/video/1")
+        ex.extract("https://www.tiktok.com/@u/video/1")
         assertEquals(null, seen.first())
     }
 
@@ -167,17 +226,16 @@ class YouTubeBotCheckTest {
                 aria2cAvailable = { true },
                 botCheckRetryDelayMs = 0L
             )
-            val file = downloader.downloadVideo("https://www.youtube.com/watch?v=abc", dir, 1080) {}
+            val file = downloader.downloadVideo("https://youtu.be/nmhYX5IeJDk", dir, 1080) {}
             assertEquals("ok", file.readText())
-            val clients = commands.map { it.getOrNull(it.indexOf("--extractor-args") + 1) }
             assertEquals(
-                "Bot-check troca o cliente (não repete com o downloader nativo)",
-                listOf("youtube:player_client=android,web", "youtube:player_client=android", "youtube:player_client=web"),
-                clients
+                "Bot-check troca o cliente (padrão → tv → visionos), sem repetir com o nativo",
+                listOf(null, "youtube:player_client=tv", "youtube:player_client=visionos"),
+                commands.map { clientsOf(it) }
             )
             assertTrue("Todas as tentativas com aria2c", commands.all { it.contains("libaria2c.so") })
-            assertEquals("O cliente que funcionou vai primeiro na próxima", "web",
-                YouTubeBotCheck.attemptsFor("https://www.youtube.com/watch?v=abc").first())
+            assertEquals("O cliente que funcionou vai primeiro na próxima", "visionos",
+                YouTubeBotCheck.attemptsFor("https://youtu.be/nmhYX5IeJDk").first())
         } finally {
             dir.deleteRecursively()
         }

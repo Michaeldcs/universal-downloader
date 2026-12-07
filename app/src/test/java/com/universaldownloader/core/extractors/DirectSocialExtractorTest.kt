@@ -467,7 +467,7 @@ class DirectSocialExtractorTest {
     @Test
     fun registry_returnsLoginFailureOverLaterFallbackFailures() = runBlocking {
         val loginFailure = ExtractionResult.Failure(
-            "Este conteúdo pode exigir que você conecte sua conta para continuar.",
+            "Este conteúdo exige login (privado) — o app só baixa vídeos públicos.",
             needsLogin = true,
             canFallback = false
         )

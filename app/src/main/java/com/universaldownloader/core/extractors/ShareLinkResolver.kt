@@ -20,9 +20,9 @@ import okhttp3.Request
  *   passa intacto.
  * - Se a resolução falhar (sem rede, bloqueio, etc.), devolve a URL original
  *   — nunca falha a análise por causa da resolução.
- * - Se a URL final for uma página de login, devolve-a mesmo assim: o
- *   extrator vai detectar que o conteúdo exige login e a UI oferece o fluxo
- *   de login. Não há contorno de login nem de DRM aqui.
+ * - Se a URL final for uma página de login, devolve a URL ORIGINAL: o
+ *   extrator detecta que o conteúdo exige login e mostra a mensagem clara
+ *   (o app não tem contas). Não há contorno de login nem de DRM aqui.
  */
 class ShareLinkResolver(private val httpClient: OkHttpClient) {
 

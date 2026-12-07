@@ -53,10 +53,10 @@ import okhttp3.OkHttpClient
  * - Links de compartilhamento (`facebook.com/share/...`, `fb.watch`) são
  *   resolvidos para a URL real do post ([ShareLinkResolver]) antes de
  *   extrair — o yt-dlp nem sempre resolve o atalho sozinho.
- * - Sem cookies de login: conteúdos privados ou que exigem conta retornam
- *   Failure com needsLogin=true. NÃO há contorno de login, de DRM nem de
- *   bloqueio da plataforma — o erro é devolvido em PT-BR e a UI oferece
- *   abrir o navegador integrado para login e tentar de novo.
+ * - Sempre ANÔNIMO (v1.0.10): nunca cookies, sessão, login ou credencial.
+ *   Conteúdos privados/com restrição de idade retornam Failure com
+ *   needsLogin=true só para a mensagem clara ("o app só baixa vídeos
+ *   públicos"). NÃO há contorno de login, de DRM nem de bloqueio.
  *
  * Regras de mapeamento (iguais às do YouTube):
  * - Só oferece alturas que a fonte tem, limitadas a 720/1080/1440/2160
@@ -70,31 +70,23 @@ class SocialExtractor(
     private val engine: YtDlpEngine = YtDlpEngine.get(context),
     /** v1.0.9: chamada de metadados do yt-dlp (injetável nos testes JVM). */
     private val infoBlock: (YoutubeDLRequest) -> com.yausername.youtubedl_android.mapper.VideoInfo =
-        { request -> YoutubeDL.getInfo(request) }
+        { request -> YoutubeDL.getInfo(request) },
+    /** v1.0.10: pause between YouTube clients after a bot-check (0 in tests). */
+    private val botCheckRetryDelayMs: Long = YouTubeBotCheck.RETRY_DELAY_MS
 ) : VideoExtractor {
 
     private val appContext = context.applicationContext
     private val shareLinkResolver = ShareLinkResolver(httpClient)
 
-    override fun supports(url: String): Boolean {
-        val host = runCatching { java.net.URL(url).host.lowercase() }.getOrNull() ?: return false
-        return host == "tiktok.com" || host.endsWith(".tiktok.com") ||
-            host == "instagram.com" || host.endsWith(".instagram.com") ||
-            host == "facebook.com" || host.endsWith(".facebook.com") ||
-            host == "fb.watch" || host.endsWith(".fb.watch") ||
-            host == "x.com" || host.endsWith(".x.com") ||
-            host == "twitter.com" || host.endsWith(".twitter.com") ||
-            // v1.0.7 — fallback do yt-dlp: YouTube quando o NewPipe falha
-            // (ex.: Shorts que o extrator não resolve) e Pinterest quando
-            // o parse direto não acha o vídeo no pin.
-            host == "youtube.com" || host.endsWith(".youtube.com") ||
-            host == "youtu.be" || host == "youtube-nocookie.com" ||
-            host.endsWith(".youtube-nocookie.com") ||
-            host == "pinterest.com" || host.endsWith(".pinterest.com") ||
-            host == "pin.it" || host.endsWith(".pin.it") ||
-            // v1.0.8: Vimeo também passa primeiro pelo yt-dlp.
-            host == "vimeo.com" || host.endsWith(".vimeo.com")
-    }
+    /**
+     * v1.0.10 (amendment) — UNIVERSAL: any http(s) link reaches yt-dlp. There
+     * is no site allowlist in front of it any more (v1.0.9 accepted only
+     * TikTok/Instagram/Facebook/X/YouTube/Pinterest/Vimeo hosts, so every
+     * other site got the old "platform not supported" error without even
+     * trying). For a site without a dedicated yt-dlp extractor, yt-dlp uses
+     * its GENERIC extractor; see [GenericExtractorFallback].
+     */
+    override fun supports(url: String): Boolean = GenericExtractorFallback.isWebUrl(url)
 
     override suspend fun extract(url: String): ExtractionResult = withContext(Dispatchers.IO) {
         val platform = platformOf(url)
@@ -128,7 +120,16 @@ class SocialExtractor(
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: YoutubeDLException) {
-            mapYoutubeDlError(e, platform)
+            if (YouTubeBotCheck.isYouTubeUrl(url) && YouTubeBotCheck.isBotCheck(errorText(e))) {
+                // v1.0.10: every anonymous client of this round was
+                // bot-checked. Count the round (the next retry starts with
+                // another client) and, after MAX_ROUNDS, stop offering
+                // retry with an honest message — never "requires login".
+                YouTubeBotCheck.recordBotCheckRound(url)
+                YouTubeBotCheck.failure(url, platform)
+            } else {
+                mapYoutubeDlError(e, platform)
+            }
         } catch (e: Exception) {
             ExtractionResult.Failure(
                 "Não foi possível analisar este link pelo yt-dlp" +
@@ -170,6 +171,24 @@ class SocialExtractor(
                 }
             }
         }
+        // v1.0.10 (amendment): a site the app has no dedicated support for,
+        // where yt-dlp's own SITE extractor failed: one more attempt with
+        // yt-dlp's GENERIC extractor before giving up (bounded, anonymous).
+        if (GenericExtractorFallback.shouldForceGeneric(
+                target, platformOf(target) != Platform.UNKNOWN, errorText(lastError)
+            )
+        ) {
+            try {
+                val info = engine.withEngine {
+                    infoBlock(buildAnonymousInfoRequest(target, null, forceGeneric = true))
+                }
+                GenericExtractorFallback.rememberForced(target)
+                if (target != url) GenericExtractorFallback.rememberForced(url)
+                return target to info
+            } catch (e: YoutubeDLException) {
+                lastError = e
+            }
+        }
         if (isDefinitiveError(lastError)) throw lastError
         val recovered = if (YtDlpEngine.looksLikeBrokenInstall(errorText(lastError))) {
             engine.repair() is YtDlpEngine.State.Ready
@@ -182,20 +201,22 @@ class SocialExtractor(
     }
 
     /**
-     * v1.0.9 — metadados do yt-dlp. No YouTube, tenta os clientes em
-     * [YouTubeBotCheck.CLIENT_ATTEMPTS] (android,web → android → web →
-     * padrão do yt-dlp): o bot-check ("Sign in to confirm you're not a
-     * bot") é falha TRANSITÓRIA do cliente web e só passa ao próximo
-     * cliente. Outro erro qualquer sobe na hora. O cliente que funcionou
-     * fica guardado para o download começar por ele.
+     * yt-dlp metadata. v1.0.10 — YouTube client order from
+     * [YouTubeBotCheck.attemptsFor]: yt-dlp's OWN default clients first (no
+     * `--extractor-args`, exactly like Seal), then only PO-token-free
+     * clients (`tv` → `visionos` → `tv_downgraded`), rotated on
+     * every new analysis of the same URL so "Tentar novamente" never
+     * repeats the identical request. A bot-check only moves to the next
+     * client; any other error is thrown at once. The client that worked is
+     * remembered so the download starts with it.
      */
     private suspend fun fetchInfo(url: String): com.yausername.youtubedl_android.mapper.VideoInfo {
         if (!YouTubeBotCheck.isYouTubeUrl(url)) {
             return engine.withEngine { infoBlock(buildInfoRequest(url, null)) }
         }
         var botCheck: YoutubeDLException? = null
-        for ((index, clients) in YouTubeBotCheck.CLIENT_ATTEMPTS.withIndex()) {
-            if (index > 0) kotlinx.coroutines.delay(YouTubeBotCheck.RETRY_DELAY_MS)
+        for ((index, clients) in YouTubeBotCheck.attemptsFor(url).withIndex()) {
+            if (index > 0) kotlinx.coroutines.delay(botCheckRetryDelayMs)
             try {
                 val info = engine.withEngine { infoBlock(buildInfoRequest(url, clients)) }
                 YouTubeBotCheck.remember(url, clients)
@@ -241,14 +262,7 @@ class SocialExtractor(
      * Sem cookies e sem login (regra do app).
      */
     private fun buildInfoRequest(url: String, playerClients: String?): YoutubeDLRequest =
-        YoutubeDLRequest(url).apply {
-            addOption("--no-playlist")
-            addOption("--no-warnings")
-            addOption("-R", 1)
-            addOption("--socket-timeout", "5")
-            // v1.0.9: cliente do YouTube (android primeiro). Sem cookies.
-            playerClients?.let { addOption("--extractor-args", YouTubeBotCheck.extractorArgs(it)) }
-        }
+        buildAnonymousInfoRequest(url, playerClients)
 
     private fun mapInfo(
         url: String,
@@ -257,23 +271,30 @@ class SocialExtractor(
     ): ExtractionResult {
         val formats = info.formats.orEmpty()
         if (formats.isEmpty() && info.url.isNullOrBlank()) {
-            return ExtractionResult.Failure(
-                "Não foi encontrado nenhum formato baixável para este link. " +
-                    "O conteúdo pode ser privado ou estar protegido.",
-                platform = platform
-            )
+            return noMediaFailure(platform, "O conteúdo pode ser privado ou estar protegido.")
         }
 
-        val videoFormats = mapVideoFormats(formats)
-        val audioFormats = mapAudioFormats(formats)
+        var videoFormats = mapVideoFormats(formats)
+        var audioFormats = mapAudioFormats(formats)
+
+        if (videoFormats.isEmpty() && audioFormats.isEmpty()) {
+            // v1.0.10 (amendment): yt-dlp's GENERIC extractor often returns
+            // formats without height/codecs/bitrate (a plain <video> or
+            // og:video file), or only a top-level `url`. v1.0.9 dropped them
+            // all and refused the link. Now they are offered as "Melhor".
+            val raw = formats.map { it.toYtFormat() }.ifEmpty {
+                listOf(YtFormat(formatId = info.formatId, url = info.url, ext = info.ext,
+                    vcodec = null, acodec = null, height = info.height, abr = 0,
+                    sizeBytes = null, fps = 0))
+            }
+            val (genericVideo, genericAudio) = mapGenericFormatsPure(raw)
+            videoFormats = genericVideo
+            audioFormats = genericAudio
+        }
 
         if (videoFormats.isEmpty() && audioFormats.isEmpty()) {
             // yt-dlp devolveu metadados mas nenhum stream direto utilizável.
-            return ExtractionResult.Failure(
-                "Não foi encontrado nenhum formato baixável para este link. " +
-                    "O conteúdo pode ser privado ou estar protegido por DRM.",
-                platform = platform
-            )
+            return noMediaFailure(platform, "O conteúdo pode ser privado ou estar protegido por DRM.")
         }
 
         return ExtractionResult.Success(
@@ -291,6 +312,19 @@ class SocialExtractor(
             )
         )
     }
+
+    /**
+     * No downloadable media in yt-dlp's answer. `canFallback=true`
+     * (v1.0.10 amendment): the next adapter (e.g. a direct file link) may
+     * still find it. Unknown sites get the honest "extraction failed" text.
+     */
+    private fun noMediaFailure(platform: Platform, hint: String): ExtractionResult.Failure =
+        ExtractionResult.Failure(
+            if (platform == Platform.UNKNOWN) GenericExtractorFallback.EXTRACTION_FAILED_MESSAGE
+            else "Não foi encontrado nenhum formato baixável para este link. $hint",
+            platform = platform,
+            canFallback = true
+        )
 
     private fun mapVideoFormats(formats: List<com.yausername.youtubedl_android.mapper.VideoFormat>): List<VideoFormat> =
         mapVideoFormatsPure(formats.map { it.toYtFormat() })
@@ -343,6 +377,22 @@ class SocialExtractor(
                     platform = platform,
                     canFallback = true
                 )
+            // v1.0.10 (amendment): an unknown site whose yt-dlp extraction
+            // (site + generic) found nothing — say extraction FAILED, never
+            // "site not supported". Other adapters may still try.
+            platform == Platform.UNKNOWN && !lower.contains("instance not initialized") &&
+                !lower.contains("failed to initialize") && !lower.contains("not available") &&
+                !lower.contains("removed") && !lower.contains("deleted") ->
+                ExtractionResult.Failure(
+                    // yt-dlp's own "Unsupported URL" only means its generic
+                    // extractor found no media: not shown, so the text never
+                    // implies the SITE is unsupported.
+                    GenericExtractorFallback.EXTRACTION_FAILED_MESSAGE +
+                        (if (lower.contains("unsupported")) "" else detail),
+                    platform = platform,
+                    canRetry = true,
+                    canFallback = true
+                )
             lower.contains("unsupported url") || lower.contains("no video formats") ->
                 ExtractionResult.Failure(
                     "Este link não é reconhecido como um vídeo por esta plataforma.$detail",
@@ -392,6 +442,35 @@ class SocialExtractor(
     companion object {
         /** Mensagem curta de motor desabilitado (mostrada só quando não há outra falha na cadeia). */
         const val ENGINE_UNAVAILABLE_MESSAGE = "yt-dlp indisponível neste aparelho."
+
+        /**
+         * v1.0.10 — the metadata request, Seal-like and ANONYMOUS:
+         * `<url verbatim> --no-playlist -R 1 --socket-timeout 5`, plus
+         * `--extractor-args youtube:player_client=…` ONLY on a YouTube
+         * fallback attempt (never on the first, default-client attempt).
+         * The library adds `--dump-json`, `--no-cache-dir`,
+         * `--js-runtimes quickjs:…` and `--ffmpeg-location`.
+         * Never: `--cookies`, `--cookies-from-browser`, `--username`,
+         * `--password`, `--user-agent`, `--add-header`, `--no-check-certificate`,
+         * `player_skip`, PO tokens or visitor data. `--no-warnings` was
+         * dropped (Seal does not pass it, and the warnings carry the real
+         * reason of a failure into the error text).
+         */
+        internal fun buildAnonymousInfoRequest(
+            url: String,
+            playerClients: String?,
+            /** v1.0.10 (amendment): `--force-generic-extractor` (unknown-site retry only). */
+            forceGeneric: Boolean = false
+        ): YoutubeDLRequest =
+            YoutubeDLRequest(url).apply {
+                addOption("--no-playlist")
+                addOption("-R", 1)
+                addOption("--socket-timeout", "5")
+                if (forceGeneric) addOption(GenericExtractorFallback.FORCE_GENERIC_OPTION)
+                playerClients?.takeIf { it.isNotBlank() }?.let {
+                    addOption("--extractor-args", YouTubeBotCheck.extractorArgs(it))
+                }
+            }
 
         /** Formato do JSON do yt-dlp, só com o que o app usa (testável em JVM). */
         internal data class YtFormat(
@@ -497,6 +576,82 @@ class SocialExtractor(
                 }
             }
             return byBitrate.values.sortedBy { it.bitrateKbps }
+        }
+
+        /** Label for a stream whose height yt-dlp could not tell (generic extractor). */
+        const val GENERIC_BEST_LABEL = "Melhor"
+
+        private val AUDIO_EXTS = setOf("mp3", "m4a", "aac", "opus", "ogg", "oga", "wav", "flac", "weba")
+
+        /**
+         * v1.0.10 (amendment) — formats from yt-dlp's GENERIC extractor,
+         * used only when [mapVideoFormatsPure]/[mapAudioFormatsPure] found
+         * nothing. Generic results often have no `vcodec`/`acodec` (unknown,
+         * not "none"), no height and no bitrate:
+         * - codecs both "none" (storyboard/mhtml) → skipped;
+         * - `vcodec == "none"`, or unknown codecs + audio extension + no
+         *   height → AUDIO; unknown bitrate is offered as 128 kbps only
+         *   (never claims more than we know);
+         * - everything else → VIDEO: "<h>p" when the height is known (then the
+         *   720p floor / 2160p cap of [QualityPolicy] apply), otherwise ONE
+         *   "Melhor" option (best available; the download uses the `-S`
+         *   sorter with the 2160p cap and no height check).
+         * Non-HLS and MP4 are preferred among equals. Never invents a height.
+         */
+        internal fun mapGenericFormatsPure(formats: List<YtFormat>): Pair<List<VideoFormat>, List<AudioFormat>> {
+            val video = mutableListOf<VideoFormat>()
+            val audio = mutableListOf<AudioFormat>()
+            for (format in formats) {
+                val formatUrl = format.url?.takeIf { it.isNotBlank() } ?: continue
+                val ext = format.ext?.lowercase()
+                if (ext == "mhtml") continue
+                if (format.vcodec == "none" && format.acodec == "none") continue
+                val unknownCodecs = format.vcodec == null && format.acodec == null
+                val isAudio = format.vcodec == "none" ||
+                    (unknownCodecs && format.height <= 0 && ext in AUDIO_EXTS)
+                if (isAudio) {
+                    audio += AudioFormat(
+                        bitrateKbps = format.abr.takeIf { it > 0 } ?: 128,
+                        url = formatUrl,
+                        mimeType = when (ext) {
+                            "mp3" -> "audio/mpeg"
+                            "webm", "weba", "opus" -> "audio/webm"
+                            else -> "audio/mp4"
+                        },
+                        sizeBytes = format.sizeBytes,
+                        formatId = format.formatId?.takeIf { it.isNotBlank() }
+                    )
+                } else {
+                    val height = format.height.coerceAtLeast(0)
+                    video += VideoFormat(
+                        qualityLabel = if (height > 0) "${height}p" else GENERIC_BEST_LABEL,
+                        height = height,
+                        url = formatUrl,
+                        mimeType = when (ext) {
+                            "webm" -> "video/webm"
+                            "mov" -> "video/quicktime"
+                            else -> "video/mp4"
+                        },
+                        sizeBytes = format.sizeBytes,
+                        // Unknown codecs: assume muxed (a plain web video has audio).
+                        videoOnly = format.acodec == "none",
+                        fps = format.fps.takeIf { it > 0 },
+                        formatId = format.formatId?.takeIf { it.isNotBlank() }
+                    )
+                }
+            }
+            val rank = compareBy<VideoFormat>({ isHls(it.url) }, { it.mimeType != "video/mp4" },
+                { -(it.sizeBytes ?: 0L) })
+            val known = video.filter { it.height > 0 }
+            val offeredVideo = if (known.isNotEmpty()) {
+                QualityPolicy.offer(known.groupBy { it.height }.values.map { it.sortedWith(rank).first() })
+            } else {
+                video.sortedWith(rank).take(1)
+            }
+            val offeredAudio = audio.groupBy { it.bitrateKbps }.values
+                .map { group -> group.minWith(compareBy({ isHls(it.url) }, { it.mimeType != "audio/mp4" })) }
+                .sortedBy { it.bitrateKbps }
+            return offeredVideo to offeredAudio
         }
     }
 }

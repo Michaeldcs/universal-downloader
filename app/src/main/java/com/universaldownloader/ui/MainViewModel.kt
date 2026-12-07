@@ -21,9 +21,10 @@ sealed class AnalysisState {
     object Idle : AnalysisState()
     object Analyzing : AnalysisState()
     data class Ready(val info: VideoInfo) : AnalysisState()
+    // v1.0.10: sem "needsLogin" na UI — o app não tem contas. Conteúdo
+    // privado/com restrição de idade só mostra a mensagem clara.
     data class Error(
         val message: String,
-        val needsLogin: Boolean = false,
         val platform: Platform = Platform.UNKNOWN,
         val canRetry: Boolean = false
     ) : AnalysisState()
@@ -169,7 +170,6 @@ class MainViewModel(private val repository: DownloadRepository) : ViewModel() {
                     _uiState.value = _uiState.value.copy(
                         analysis = AnalysisState.Error(
                             result.message,
-                            result.needsLogin,
                             result.platform,
                             result.canRetry
                         )
@@ -189,23 +189,6 @@ class MainViewModel(private val repository: DownloadRepository) : ViewModel() {
      *  botão "Tentar de novo" — isto é só uma válvula de escape programática. */
     fun retryExtractorInit() {
         viewModelScope.launch { repository.retryExtractorInit() }
-    }
-
-    /**
-     * Chamado quando o usuário conclui o login de uma plataforma no
-     * navegador integrado. Se a última análise falhou por exigir login
-     * nessa plataforma, tenta de novo AUTOMATICAMENTE.
-     * @return true quando disparou uma nova análise.
-     */
-    fun onLoginCompleted(platform: Platform): Boolean {
-        val analysis = _uiState.value.analysis
-        if (analysis is AnalysisState.Error && analysis.needsLogin &&
-            (analysis.platform == Platform.UNKNOWN || analysis.platform == platform)
-        ) {
-            analyze()
-            return true
-        }
-        return false
     }
 
     fun selectType(type: DownloadType) {

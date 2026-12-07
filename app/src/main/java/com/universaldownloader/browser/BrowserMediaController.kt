@@ -4,8 +4,8 @@ import android.webkit.WebView
 import androidx.compose.runtime.mutableStateOf
 
 /**
- * v1.0.9 — elo entre a Activity e as WebViews do navegador (aba Navegador
- * e overlay de login), para:
+ * v1.0.9 — elo entre a Activity e a WebView do navegador (aba Navegador;
+ * v1.0.10: o overlay de login foi removido), para:
  * - **ciclo de vida:** pausar a mídia das WebViews quando o app vai para
  *   o fundo (onStop) e retomar a visível na volta (onStart) — o áudio não
  *   continua com o app minimizado. Exceção: em picture-in-picture nada é

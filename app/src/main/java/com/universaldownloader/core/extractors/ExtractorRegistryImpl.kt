@@ -28,8 +28,9 @@ import com.universaldownloader.core.model.Platform
  * TikTok/Instagram, que só têm o yt-dlp).
  *
  * Ordem (v1.0.8, montada no RepositoryProvider): yt-dlp
- * ([SocialExtractor], PRIMÁRIO para YouTube/X/Pinterest/Facebook/
- * Instagram/TikTok/Vimeo) → NewPipe (YouTube) → Vimeo → Direto social
+ * ([SocialExtractor], PRIMÁRIO para QUALQUER link http(s) desde a emenda
+ * da v1.0.10 — sem lista de sites; sites sem extrator próprio passam pelo
+ * extrator genérico do yt-dlp) → NewPipe (YouTube) → Vimeo → Direto social
  * (X/Pinterest/Facebook) → Direto (.mp4/.m3u8). Como o yt-dlp vem
  * primeiro, a falha dele (menos DRM) é "leve" e os extratores próprios
  * tentam em seguida.
@@ -72,9 +73,12 @@ class ExtractorRegistryImpl(
         }
         return firstLoginFailure
             ?: lastFallbackFailure
+            // v1.0.10 (amendment): no adapter took the input. SocialExtractor
+            // (yt-dlp) accepts ANY http(s) link, so this only happens when
+            // the input is not a web link — never "site not supported".
             ?: ExtractionResult.Failure(
-                "Plataforma não suportada. O app baixa vídeos do YouTube, Vimeo, " +
-                    "TikTok, Instagram, Facebook, X e links diretos de vídeo (.mp4, .webm, .mov, .m3u8).",
+                if (GenericExtractorFallback.isWebUrl(trimmed)) GenericExtractorFallback.EXTRACTION_FAILED_MESSAGE
+                else GenericExtractorFallback.NOT_A_LINK_MESSAGE,
                 platform = Platform.UNKNOWN
             )
     }

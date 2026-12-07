@@ -1,7 +1,6 @@
 package com.universaldownloader.browser
 
 import android.annotation.SuppressLint
-import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -41,68 +40,46 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.universaldownloader.core.model.Platform
 import com.universaldownloader.ui.glass.GlassIconButton
 import com.universaldownloader.ui.glass.GlassSurface
-import com.universaldownloader.ui.glass.PillButton
 import com.universaldownloader.ui.theme.AccentSoft
 import com.universaldownloader.ui.theme.TextPrimary
 import com.universaldownloader.ui.theme.TextSecondary
 
 /**
- * Navegador integrado (WebView) para login nas plataformas.
+ * Navegador integrado (WebView) — v1.0.10: ANÔNIMO.
  *
- * v1.0.9: botão voltar do sistema ([BackHandler] → histórico da WebView,
- * PiP numa página de vídeo, ou fechar — [BrowserPipPolicy]); mídia pausada
- * quando o navegador fica oculto ou o app vai para o fundo e
- * picture-in-picture via [BrowserMediaController]. Continua sem ler
- * cookies e sem injetar JavaScript (o critério do PiP é a URL atual).
+ * O app não tem conexão de conta nenhuma. Este navegador não oferece login,
+ * não guarda sessão e não usa estado de login: não há botão "Já fiz login",
+ * não há overlay de login e nada daqui chega ao yt-dlp ou ao download.
+ * [AnonymousBrowserSession] apaga cookies e armazenamento web ao abrir e ao
+ * fechar (como uma aba anônima) e recusa cookies de terceiros.
  *
- * SEGURANÇA — o que este navegador faz e o que ele NÃO faz:
- *  - Faz: abre a página OFICIAL de login da plataforma e deixa o usuário digitar
- *    a senha dele lá, na página da própria plataforma, como faria no Chrome.
- *  - NÃO faz: não pede senha dentro do app; não copia, lê ou exporta cookies,
- *    tokens ou credenciais para nenhum serviço externo; não injeta JavaScript;
- *    não intercepta requisições nem respostas. O WebViewClient/WebChromeClient
- *    abaixo só observam progresso, título e URL — para a barra de endereço e o
- *    indicador de carregamento.
- *  - A sessão de login vive apenas no CookieManager do WebView do sistema, como
- *    em qualquer navegador. O app guarda, no [ConnectedAccountsStore], somente o
- *    fato "usuário disse que conectou" (booleano + data).
- *  - Estar conectado aqui NÃO garante permissão de download: o extrator valida
- *    o acesso a cada conteúdo e continua devolvendo "exige login" quando preciso.
- *  - Sem contorno de DRM.
+ * v1.0.9 (mantido): botão voltar do sistema ([BackHandler] → histórico da
+ * WebView, PiP numa página de vídeo, ou fechar — [BrowserPipPolicy]); mídia
+ * pausada quando o navegador fica oculto ou o app vai para o fundo e
+ * picture-in-picture via [BrowserMediaController]. Sem injetar JavaScript
+ * (o critério do PiP é a URL atual); nada de interceptar requisições — o
+ * WebViewClient/WebChromeClient só observam progresso, título e URL.
+ * Sem contorno de DRM.
  *
- * Como o app sabe que o login terminou: ele NÃO tenta detectar sozinho (isso
- * exigiria ler cookies ou injetar JS). Quando terminar o login na página, o
- * usuário toca em "Já fiz login" — aí o [onLoginFinished] marca a plataforma
- * como conectada. Se ele fechar sem tocar no botão, nada é marcado.
+ * Visual Liquid Glass: barra de ferramentas em botões circulares de vidro e
+ * barra de endereço em vidro fosco.
  *
- * Visual Liquid Glass: barra de ferramentas em botões circulares de vidro,
- * barra de endereço em vidro fosco, pílula branca para confirmar o login.
- * A WebView em si é a página da plataforma — não dá para "envidraçar".
- *
- * @param initialUrl URL inicial (página oficial de login da plataforma, ou google.com).
- * @param platform plataforma que o usuário está conectando (null = navegação livre).
- * @param onLoginFinished chamado quando o usuário confirma que concluiu o login.
- * @param onClose volta para a tela anterior (callback do NavHost / chamador).
+ * @param initialUrl URL inicial (google.com).
+ * @param onClose volta para a aba Início.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun BrowserScreen(
     initialUrl: String,
-    platform: Platform?,
-    onLoginFinished: (Platform) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     /** v1.0.9: elo com a Activity (ciclo de vida da mídia + PiP). */
     mediaController: BrowserMediaController? = null,
     /** v1.0.9: este navegador é o que está visível (recebe o voltar, toca mídia). */
     isActive: Boolean = true,
-    // v1.0.9: chave própria por navegador — antes a aba Navegador e o
-    // overlay de login COMPARTILHAVAM o mesmo BrowserViewModel (mesma
-    // chave padrão no ViewModelStore da Activity).
-    viewModel: BrowserViewModel = viewModel(key = "browser-${platform?.name ?: "free"}") {
+    viewModel: BrowserViewModel = viewModel(key = "browser-anonymous") {
         BrowserViewModel(initialUrl)
     }
 ) {
@@ -113,9 +90,12 @@ fun BrowserScreen(
     // A WebView é criada uma única vez e sobrevive a recomposições. É destruída
     // quando o Composable sai da composição (onDispose -> destroy()).
     val webView = remember {
+        // v1.0.10: começa sempre sem sessão (anônimo).
+        AnonymousBrowserSession.wipe()
         WebView(context).apply {
-            settings.javaScriptEnabled = true // muitas páginas de login exigem JS
-            settings.domStorageEnabled = true // login moderno usa local/session storage
+            AnonymousBrowserSession.prepare(this)
+            settings.javaScriptEnabled = true // players de vídeo exigem JS
+            settings.domStorageEnabled = true // sites modernos usam local/session storage
             settings.javaScriptCanOpenWindowsAutomatically = false
             settings.setSupportMultipleWindows(false)
             webViewClient = object : WebViewClient() {
@@ -168,7 +148,11 @@ fun BrowserScreen(
     // Registro da WebView na Activity (pausa no fundo, PiP).
     DisposableEffect(webView) {
         mediaController?.register(webView)
-        onDispose { mediaController?.unregister(webView) }
+        onDispose {
+            mediaController?.unregister(webView)
+            // v1.0.10: nenhuma sessão sobrevive ao navegador (anônimo).
+            AnonymousBrowserSession.wipe()
+        }
     }
 
     // Navegador oculto (outra aba / overlay por cima) não toca mídia.
@@ -183,7 +167,7 @@ fun BrowserScreen(
                 // Fechar o pop-up (X): para o vídeo e fecha o navegador.
                 runCatching { webView.onPause() }
                 runCatching { webView.stopLoading() }
-                runCatching { webView.loadUrl(if (platform == null) initialUrl else "about:blank") }
+                runCatching { webView.loadUrl(initialUrl) }
                 onClose()
             }
         } else {
@@ -309,28 +293,5 @@ fun BrowserScreen(
             },
             onRelease = { it.destroy() }
         )
-
-        // --- Rodapé: confirmação manual de login ---
-        if (platform != null && !inPip) {
-            Text(
-                text = "Faça login na página oficial do ${platform.displayName}. " +
-                    "O app nunca pede sua senha — digite-a somente aqui, na página da plataforma. " +
-                    "Quando terminar, toque no botão abaixo.",
-                color = TextSecondary,
-                fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
-            )
-            PillButton(
-                text = "Já fiz login — conectar ${platform.displayName}",
-                onClick = {
-                    // Garante que os cookies da sessão sejam persistidos pelo WebView.
-                    CookieManager.getInstance().flush()
-                    onLoginFinished(platform)
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 20.dp, end = 20.dp, bottom = 16.dp)
-            )
-        }
     }
 }

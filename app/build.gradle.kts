@@ -16,8 +16,8 @@ android {
         applicationId = "com.universaldownloader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.0.9"
+        versionCode = 11
+        versionName = "1.0.10"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -118,6 +118,12 @@ dependencies {
     // destroyProcessById/updateYoutubeDL, FFmpeg/Aria2c.getInstance().init)
     // é a mesma. O módulo ffmpeg é necessário para o yt-dlp MESCLAR vídeo
     // + áudio (sem ele o yt-dlp caía no formato único 360p).
+    // v1.0.10: 0.18.1 is still the latest youtubedl-android on Maven Central
+    // (2025-11-16), but the yt-dlp binary it bundles is older than the
+    // current stable. The app overrides the library resource with
+    // app/src/main/res/raw/ytdlp = yt-dlp 2026.12.06 (zipapp, SHA-256
+    // 72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d),
+    // and the runtime STABLE updater keeps it current afterwards.
     val youtubedlAndroid = "0.18.1"
     implementation("io.github.junkfood02.youtubedl-android:library:$youtubedlAndroid")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid")

@@ -4,8 +4,167 @@ Aplicativo Android (Kotlin + Jetpack Compose) para baixar vídeos e extrair áud
 a partir de links de várias plataformas. Funciona de verdade: identificação real do link,
 download com progresso, junção de vídeo+áudio com FFmpeg e extração de MP3.
 
-> Status: **v1.0.9 (versionCode 10)** — bot-check do YouTube sem "exige
-> login", botão voltar no navegador e picture-in-picture. Histórico abaixo.
+> Status: **v1.0.10 (versionCode 11)** — universal links (any http(s)
+> link goes to yt-dlp, generic extractor included), no accounts at all
+> (anonymous only), yt-dlp 2026.12.06 bundled, PO-token-free YouTube client
+> order and a retry that changes the request. History below.
+
+## v1.0.10 — universal links, anonymous only, Accounts removed, Shorts bot-check work (2026-12-06)
+
+### 1. Accounts removed
+- Deleted `browser/AccountsScreen.kt`, `browser/AccountsViewModel.kt`,
+  `browser/ConnectedAccountsStore.kt` (the stored "connected" boolean).
+- Navigation: new `ui/AppDestination.kt` (HOME, BROWSER); the pager uses
+  `AppDestination.count` (2). The capsule (`ui/glass/LiquidGlass.kt`) lost
+  only its "Contas" tab line; `ui/HomeScreen.kt` lost only the
+  `onNavigateToAccounts` parameter and the "Conectar conta" button. No
+  other visual/layout change in either file (they had to be touched: the
+  tab and the button lived there).
+- `MainActivity`: login overlay (`LoginBrowser`), `AccountsViewModel` and
+  `onLoginCompleted` removed. `MainViewModel`: `onLoginCompleted` and the
+  UI `needsLogin` flag removed.
+- `BrowserScreen`: anonymous browser only — no platform/login parameters,
+  no "Já fiz login" footer, no `CookieManager.flush()`. New
+  `browser/AnonymousBrowserSession.kt` wipes WebView cookies + web storage
+  when the browser opens and closes and refuses third-party cookies. It is
+  the only file that touches `CookieManager`, and only to delete/refuse.
+- Login-prompt texts ("conecte sua conta") replaced by "o app só baixa
+  vídeos públicos, sem login". `needsLogin` remains only on the extractor
+  result, to pick the private/age-restricted message.
+
+### 2. YouTube Shorts bot-check (anonymous only)
+- (a) yt-dlp: youtubedl-android 0.18.1 (latest on Maven Central, published
+  2025-11-16) bundles an older yt-dlp; the exact bundled version could not be
+  read here (Maven Central is blocked in this environment). Latest stable is
+  **2026.12.06**. Now bundled as `app/src/main/res/raw/ytdlp` (overrides the
+  library's `R.raw.ytdlp`; SHA-256
+  `72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d`,
+  matches the release `SHA2-256SUMS`; zipapp with `yt-dlp-ejs` included;
+  needs Python ≥ 3.11 — the library ships 3.11). Fresh installs start on
+  2026.12.06; existing installs get it from the STABLE runtime updater.
+- (b) Args: metadata = `<url verbatim> --no-playlist -R 1 --socket-timeout 5`
+  (library adds `--dump-json`, `--no-cache-dir`, `--js-runtimes quickjs:…`,
+  `--ffmpeg-location`). `--no-warnings` dropped (Seal does not pass it).
+  No URL rewriting. Download keeps `-S res:<H>,proto,vcodec:h264,ext,acodec:aac`
+  and aria2c. No cookies, user-agent, headers, `--no-check-certificate`,
+  `player_skip`, PO token or visitor data anywhere.
+- (c) PO-token provider: **not added**. bgutil-ytdlp-pot-provider needs a
+  Node ≥ 22 / Deno ≥ 2 server or Docker; yt-dlp-getpot-wpc needs a desktop
+  browser. Neither can run bundled inside the app, and the bgutil docs say
+  a PO token does not bypass IP-based bot checks anyway.
+- (d) Clients: v1.0.9 forced `android,web`. In 2026.12.06 both require a GVS
+  PO token (`required=True`), so they are exactly the clients YouTube
+  refuses. New order: yt-dlp default (`tv_samsung`, `visionos`, with no
+  `--extractor-args`) → `tv` → `visionos` → `tv_downgraded`. A client
+  that requires a PO token is never forced.
+- (e) Retry: every new analysis of the same URL rotates the client order,
+  so "Tentar novamente" never repeats the same first request. The recovery
+  step also checks for a yt-dlp update. After 3 fully bot-checked analyses
+  within 30 min, retry is no longer offered and the message says every
+  anonymous client was blocked (an IP block: try later or on another network).
+
+### 3. Universal link (amendment, same versionCode 11)
+If a link has video or audio, the app tries to download it, whatever the
+site. v1.0.9 refused every site outside a fixed list before even trying.
+- **Gates removed.** `SocialExtractor.supports()` was a host allowlist
+  (TikTok/Instagram/Facebook/X/YouTube/Pinterest/Vimeo), so any other site
+  got the old "platform not supported" error without yt-dlp ever running.
+  It now accepts any http(s) URL (`GenericExtractorFallback.isWebUrl`).
+  The clipboard detector's host pattern is gone too: it now suggests any
+  http(s) link. The only up-front refusal left is input that is not a web
+  link ("Isto não parece um link").
+- **yt-dlp first, verbatim, anonymous.** An unknown-site URL goes to yt-dlp
+  exactly as pasted, with the same v1.0.10 args (`--no-playlist -R 1
+  --socket-timeout 5`). yt-dlp uses its site extractor if it has one, else
+  its **generic extractor** (HTML5 video, og:video, embeds, direct files,
+  HLS/DASH manifests).
+- **Forced generic retry.** If yt-dlp's *site* extractor fails on a site
+  without dedicated app support (not "Unsupported URL", which means the
+  generic extractor already ran, and not DRM/private/removed), the app
+  makes **one** extra attempt with `--force-generic-extractor`. The URL is
+  remembered in memory so the download uses the same extractor. Never for
+  YouTube; bounded to one attempt.
+- **Generic results are no longer dropped.** The generic extractor often
+  returns formats with no height, codecs or bitrate; v1.0.9 discarded them
+  and refused the link. They are now offered as **"Melhor"** (best
+  available; no invented resolution). Known heights still follow the 720p
+  floor / 2160p cap. An audio-only file with unknown bitrate is offered at
+  128 kbps only.
+- **Honest failure text.** A link is reported as failed only after yt-dlp
+  (site + generic) and the existing fallbacks all failed. The message says
+  extraction failed, not that the site is unsupported.
+- **Fallback order unchanged:** yt-dlp → NewPipe (YouTube) → Vimeo →
+  DirectSocialExtractor (X/Pinterest/Facebook) → DirectExtractor (direct
+  files). Known platforms keep their own fallbacks and do not get the
+  forced generic retry.
+- **Reference used:** public GPL-3.0 apps Seal and YTDLnis, read as
+  reference only, nothing copied. Seal matches any URL with a site-agnostic
+  regex and passes it to yt-dlp; YTDLnis offers generic "best" choices when
+  yt-dlp returns no usable per-format data. YTDLnis also mints YouTube PO
+  tokens by running YouTube's BotGuard JavaScript in a WebView, with tokens
+  bound to `visitor_data`. That is a browser-session mechanism, so it is
+  **not** used here.
+- **Known limit:** the forced-generic memory is per process. If Android
+  kills the app between analysis and download, the yt-dlp download runs
+  without it and may fail, and the worker then falls back to the direct
+  streams saved by the analysis.
+- There is no site-specific code for any particular site in this change.
+  (The "pixete"/"pichete" name mentioned during this round was a mistake:
+  no such site exists, and nothing was added for it.)
+
+### 4. FFmpegKit dependency: decision recorded (no code change)
+`com.arthenica:ffmpeg-kit-min:6.0-2` is **kept exactly as it is**.
+- **Why it should still resolve:** the original FFmpegKit project was
+  retired and its binaries were removed from Maven Central. But
+  `settings.gradle.kts` lists Google's copy of Maven Central
+  (`maven-central.storage-download.googleapis.com/maven2`) *before* Maven
+  Central, and that copy was added in v1.0.1 precisely to resolve the
+  vanished 6.0-2 (see the v1.0.1 notes below).
+- **Why not switch:** 6.0-2 includes 32-bit libraries, so 32-bit phones
+  keep merging, quality checks and MP3 conversion in the fallback route.
+- **The test is CI:** the GitHub Actions run (`./gradlew assembleDebug
+  testDebugUnitTest`) on a clean checkout is the proof that 6.0-2 still
+  resolves. That could not be proven here (no Android SDK, and this
+  environment cannot reach Maven Central or Google's mirror). If CI fails
+  on this dependency, record the exact resolver error and make a new
+  decision. Do not switch automatically.
+- **Options already checked; do not retry them:**
+  - `artenik/ffmpeg-kit` **does not exist**. No GitHub repo, Maven
+    artifact or package by that name was found.
+  - `dev.ffmpegkit-maintained:ffmpeg-kit-min:8.1.7` was checked and
+    **rejected**. It is free (LGPL-3.0, Maven Central) and keeps the same
+    `com.arthenica.ffmpegkit` API, but it ships only 64-bit libraries
+    (`arm64-v8a`, `x86_64`). On 32-bit phones FFmpegKit would fail to load.
+    Its publisher also sells a paid "Pro" tier (not needed by the app).
+  - A self-hosted GitHub mirror of `com.arthenica` artifacts exists, but
+    its license and hosting terms were not vetted.
+  - Self-building 32-bit libraries for the 8.1 line: too big a change for
+    this release.
+
+### Verification (honest)
+- Ran here (Kotlin 2.0.20 + stubs, no Android SDK): **94 tests, all
+  pass**: UniversalLinkTest 9 (new), YouTubeBotCheckTest 11,
+  AnonymousRequestTest 5, NoAccountsPolicyTest 4, BrowserPipPolicyTest 8,
+  YtDlpPrimaryTest 8 (incl. QualityPolicy), YtDlpDownloaderTest 15,
+  YtDlpEngineTest 17, YtDlpDisabledFallbackTest 6,
+  RepositoryStreamSelectionTest 11.
+- **No real unknown-site link was proven live here.** The unknown-site
+  tests use a fixture URL (`https://example-video-site.example/watch/123`,
+  a reserved test domain) and a fake yt-dlp. They prove the URL reaches the
+  yt-dlp path verbatim, the forced-generic retry, and the failure text; not
+  that any real site downloads. There is no "pixete" site or link to test.
+- NOT run here (need real OkHttp / local sockets / network): DownloaderTest
+  (6), DownloadReproductionTest (1), DirectSocialExtractorTest (27),
+  LinkResolverTest (3), ExtractionRealTest (2, live). Their sources are
+  unchanged except one fixture string. Compose/Activity code (MainActivity,
+  BrowserScreen, HomeScreen, LiquidGlass) was not compiled here, and neither
+  was the full `RepositoryImpl.kt` (Room/WorkManager); its clipboard change
+  is small and only its pure companion was compiled and tested.
+- **The Shorts fix is NOT proven on a device.** YouTube is unreachable from
+  this environment (the proxy blocks it), and CI runs from a datacenter IP
+  that YouTube bot-checks. Only the request shape and the retry logic are
+  proven, with fixtures. If the phone's IP is flagged, no anonymous
+  client fixes it — the app now says so instead of looping.
 
 ## v1.0.9 — bot-check, voltar e picture-in-picture (2026-12-06)
 

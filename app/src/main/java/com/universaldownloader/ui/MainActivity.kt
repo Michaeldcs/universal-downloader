@@ -1,7 +1,6 @@
 package com.universaldownloader.ui
 
 import android.Manifest
-import android.app.Application
 import android.app.PictureInPictureParams
 import android.content.res.Configuration
 import android.util.Rational
@@ -22,27 +21,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.viewmodel.compose.viewModel
-import com.universaldownloader.browser.AccountsScreen
-import com.universaldownloader.browser.AccountsViewModel
 import com.universaldownloader.browser.BrowserMediaController
 import com.universaldownloader.browser.BrowserPipPolicy
 import com.universaldownloader.browser.BrowserScreen
 import com.universaldownloader.core.DownloadRepository
 import com.universaldownloader.core.RepositoryProvider
-import com.universaldownloader.core.model.Platform
 import com.universaldownloader.ui.glass.AmbientBackground
 import com.universaldownloader.ui.glass.LiquidGlassNavBar
 import com.universaldownloader.ui.theme.UniversalDownloaderTheme
@@ -52,13 +42,14 @@ import kotlinx.coroutines.launch
  * Activity única do app. Cria o repositório (motor) via [RepositoryProvider],
  * instancia o [MainViewModel], recebe links compartilhados (ACTION_SEND),
  * verifica o clipboard ao retomar e hospeda a navegação Liquid Glass:
- * um [HorizontalPager] com as 3 abas (Início / Navegador / Contas) e uma
- * cápsula flutuante com a bolha única de vidro que segue o swipe.
+ * um [HorizontalPager] com as 2 abas de [AppDestination] (Início /
+ * Navegador) e uma cápsula flutuante com a bolha única de vidro que segue
+ * o swipe.
  *
- * O navegador de login (com URL + plataforma) abre como overlay em tela
- * cheia por cima do pager, com o mesmo comportamento de antes: ao confirmar
- * o login, marca a plataforma como conectada, tenta de novo a análise que
- * falhou por exigir login e volta para a aba certa.
+ * v1.0.10: a aba "Contas", o overlay de login e todo estado de "conta
+ * conectada" foram REMOVIDOS. O app não tem conexão de conta nenhuma: os
+ * downloads são sempre anônimos (colar o link e baixar), e o Navegador é
+ * só um navegador anônimo.
  */
 class MainActivity : ComponentActivity() {
 
@@ -223,27 +214,20 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** Navegador de login aberto por cima do pager (plataforma + URL oficial). */
-private data class LoginBrowser(val platform: Platform, val url: String)
-
 @Composable
 private fun MainNavHost(
     viewModel: MainViewModel,
     repository: DownloadRepository,
     browserController: BrowserMediaController
 ) {
-    // Pager das 3 abas. beyondViewportPageCount = 1 mantém as vizinhas
-    // compostas — o WebView do Navegador não é destruído ao trocar de aba.
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
-    val scope = rememberCoroutineScope()
-    // Um único AccountsViewModel (escopo da Activity) para marcar a plataforma
-    // como conectada quando o login termina no navegador.
-    val accountsViewModel: AccountsViewModel = viewModel(
-        factory = AccountsViewModel.Factory(
-            LocalContext.current.applicationContext as Application
-        )
+    // Pager das 2 abas (v1.0.10: sem "Contas"). beyondViewportPageCount = 1
+    // mantém a vizinha composta — o WebView do Navegador não é destruído
+    // ao trocar de aba.
+    val pagerState = rememberPagerState(
+        initialPage = AppDestination.HOME.page,
+        pageCount = { AppDestination.count }
     )
-    var loginBrowser by remember { mutableStateOf<LoginBrowser?>(null) }
+    val scope = rememberCoroutineScope()
     // v1.0.9: em picture-in-picture só o vídeo aparece (sem a cápsula).
     val inPip = browserController.inPip.value
 
@@ -258,54 +242,19 @@ private fun MainNavHost(
             beyondViewportPageCount = 1,
             userScrollEnabled = !inPip
         ) { page ->
-            when (page) {
-                0 -> HomeScreen(
+            when (AppDestination.fromPage(page)) {
+                AppDestination.HOME -> HomeScreen(
                     viewModel = viewModel,
-                    repository = repository,
-                    onNavigateToAccounts = {
-                        scope.launch { pagerState.animateScrollToPage(2) }
-                    }
+                    repository = repository
                 )
-                1 -> BrowserScreen(
+                AppDestination.BROWSER -> BrowserScreen(
                     initialUrl = "https://www.google.com",
-                    platform = null,
-                    onLoginFinished = {},
-                    onClose = { scope.launch { pagerState.animateScrollToPage(0) } },
-                    mediaController = browserController,
-                    // Visível = aba Navegador na tela e sem overlay por cima.
-                    isActive = loginBrowser == null && pagerState.currentPage == 1
-                )
-                else -> AccountsScreen(
-                    onOpenBrowser = { platform, loginUrl ->
-                        loginBrowser = LoginBrowser(platform, loginUrl)
+                    onClose = {
+                        scope.launch { pagerState.animateScrollToPage(AppDestination.HOME.page) }
                     },
-                    onBack = { scope.launch { pagerState.animateScrollToPage(0) } },
-                    viewModel = accountsViewModel
-                )
-            }
-        }
-
-        // Overlay de login: navegador em tela cheia por cima do pager.
-        loginBrowser?.let { browser ->
-            Box(modifier = Modifier.fillMaxSize()) {
-                AmbientBackground(modifier = Modifier.fillMaxSize())
-                BrowserScreen(
-                    initialUrl = browser.url,
-                    platform = browser.platform,
-                    onLoginFinished = { loggedPlatform ->
-                        accountsViewModel.markConnected(loggedPlatform)
-                        // Se a última análise falhou por exigir login nessa
-                        // plataforma, tenta de novo AUTOMATICAMENTE e volta
-                        // para a Início, onde a análise recomeça sozinha.
-                        val retried = viewModel.onLoginCompleted(loggedPlatform)
-                        loginBrowser = null
-                        scope.launch {
-                            pagerState.animateScrollToPage(if (retried) 0 else 2)
-                        }
-                    },
-                    onClose = { loginBrowser = null },
                     mediaController = browserController,
-                    isActive = true
+                    // Visível = aba Navegador na tela.
+                    isActive = pagerState.currentPage == AppDestination.BROWSER.page
                 )
             }
         }

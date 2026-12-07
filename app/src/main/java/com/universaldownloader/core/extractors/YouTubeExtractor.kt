@@ -105,8 +105,9 @@ class YouTubeExtractor : VideoExtractor {
             )
         } catch (e: AgeRestrictedContentException) {
             ExtractionResult.Failure(
-                "Este vídeo tem restrição de idade. Conecte sua conta do YouTube " +
-                    "para verificar a idade e tentar novamente.",
+                // v1.0.10: o app não tem contas — só a mensagem clara.
+                "Este vídeo tem restrição de idade e exige login no YouTube. " +
+                    "O app só baixa vídeos públicos, sem login.",
                 needsLogin = true,
                 platform = Platform.YOUTUBE
             )
@@ -130,12 +131,9 @@ class YouTubeExtractor : VideoExtractor {
             // de ContentNotAvailableException — o bot-check aparecia como
             // "removido". É vídeo público: falha transitória.
             if (isBotCheckException(e)) {
-                ExtractionResult.Failure(
-                    YouTubeBotCheck.BOT_CHECK_MESSAGE,
-                    platform = Platform.YOUTUBE,
-                    canRetry = true,
-                    canFallback = true
-                )
+                // v1.0.10: same message/retry state as the yt-dlp path
+                // (exhausted after MAX_ROUNDS → no retry offered).
+                YouTubeBotCheck.failure(url, Platform.YOUTUBE)
             } else {
                 ExtractionResult.Failure(
                     "Este vídeo foi removido ou não está mais disponível.",
@@ -147,12 +145,7 @@ class YouTubeExtractor : VideoExtractor {
             // "confirme que você não é um robô") — vídeo PÚBLICO, falha
             // transitória: mesma mensagem do yt-dlp, nunca "exige login".
             if (isBotCheckException(e)) {
-                return@withContext ExtractionResult.Failure(
-                    YouTubeBotCheck.BOT_CHECK_MESSAGE,
-                    platform = Platform.YOUTUBE,
-                    canRetry = true,
-                    canFallback = true
-                )
+                return@withContext YouTubeBotCheck.failure(url, Platform.YOUTUBE)
             }
             // runCatching: nos testes JVM o android.util.Log é stub e
             // lança RuntimeException — sem o guarda, o erro REAL da

@@ -1,5 +1,6 @@
 package com.universaldownloader.core.download
 
+import com.universaldownloader.core.extractors.GenericExtractorFallback
 import com.universaldownloader.core.extractors.YouTubeBotCheck
 import com.universaldownloader.core.extractors.YtDlpEngine
 import com.yausername.youtubedl_android.YoutubeDL
@@ -153,13 +154,15 @@ class YtDlpDownloader(
     }
 
     /**
-     * v1.0.9 — no YouTube, tenta os clientes do player em ordem
-     * ([YouTubeBotCheck.attemptsFor]: o que funcionou na análise primeiro,
-     * depois android,web → android → web → padrão do yt-dlp). Só o
-     * bot-check ([BotCheckException]) passa ao próximo cliente; qualquer
-     * outro erro sobe na hora. Fora do YouTube: uma tentativa, sem
-     * `--extractor-args`. Se todos caírem no bot-check, a mensagem final é
-     * a de "confirmação de robô" — nunca "exige login".
+     * YouTube player-client attempts ([YouTubeBotCheck.attemptsFor]): the
+     * client that worked in the analysis first; otherwise v1.0.10's order —
+     * yt-dlp's DEFAULT clients (no `--extractor-args`, like Seal), then only
+     * PO-token-free clients (`tv` → `visionos` →
+     * `tv_downgraded`). v1.0.9 forced `android,web` first, which both need a PO
+     * token and were the ones YouTube bot-checked. Only a bot-check
+     * ([BotCheckException]) moves to the next client; any other error is
+     * thrown at once. Outside YouTube: one attempt, no `--extractor-args`.
+     * Each client is tried once (bounded). Never cookies/session/login.
      */
     private suspend fun withPlayerClients(
         pageUrl: String,
@@ -393,9 +396,16 @@ class YtDlpDownloader(
             height: Int?,
             formatIds: String? = null,
             useAria2c: Boolean = true,
-            playerClients: String? = null
+            playerClients: String? = null,
+            /**
+             * v1.0.10 (amendment): the analysis of this URL only worked with
+             * yt-dlp's GENERIC extractor ([GenericExtractorFallback]), so the
+             * download uses it too (same extractor → same format IDs).
+             */
+            forceGeneric: Boolean = GenericExtractorFallback.isForced(pageUrl)
         ): YoutubeDLRequest {
             return YoutubeDLRequest(pageUrl).apply {
+                if (forceGeneric) addOption(GenericExtractorFallback.FORCE_GENERIC_OPTION)
                 addPlayerClients(playerClients)
                 formatIds?.trim()?.takeIf { it.isNotEmpty() }?.let { ids ->
                     addOption("-f", "$ids/bv*+ba/b")
@@ -424,9 +434,16 @@ class YtDlpDownloader(
             outputTemplate: String,
             bitrateKbps: Int,
             useAria2c: Boolean = true,
-            playerClients: String? = null
+            playerClients: String? = null,
+            /**
+             * v1.0.10 (amendment): the analysis of this URL only worked with
+             * yt-dlp's GENERIC extractor ([GenericExtractorFallback]), so the
+             * download uses it too (same extractor → same format IDs).
+             */
+            forceGeneric: Boolean = GenericExtractorFallback.isForced(pageUrl)
         ): YoutubeDLRequest {
             return YoutubeDLRequest(pageUrl).apply {
+                if (forceGeneric) addOption(GenericExtractorFallback.FORCE_GENERIC_OPTION)
                 addPlayerClients(playerClients)
                 addOption("-x")
                 addOption("--audio-format", "mp3")

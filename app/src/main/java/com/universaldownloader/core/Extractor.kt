@@ -17,7 +17,9 @@ interface VideoExtractor {
 
 /**
  * Tries the registered adapters in order and returns the first result.
- * If no adapter supports the URL, returns Failure("Plataforma não suportada...").
+ * v1.0.10: the yt-dlp adapter supports every http(s) URL (no site allowlist),
+ * so a link is only reported as failed after extraction itself failed; a
+ * non-link input gets "Isto não parece um link".
  */
 interface ExtractorRegistry {
     suspend fun extract(url: String): ExtractionResult

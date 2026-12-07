@@ -263,7 +263,7 @@ class DirectSocialExtractor(private val client: OkHttpClient) : VideoExtractor {
             return ExtractionResult.Failure(
                 if (onLogin) {
                     "O Facebook pediu login para mostrar este vídeo. Ele pode ser privado " +
-                        "ou de um grupo fechado — conecte sua conta e tente de novo."
+                        "ou de um grupo fechado — o app só baixa vídeos públicos, sem login."
                 } else {
                     "Não encontrei o vídeo nesta página do Facebook. Confira se o link é de " +
                         "um vídeo/reel público e tente novamente."

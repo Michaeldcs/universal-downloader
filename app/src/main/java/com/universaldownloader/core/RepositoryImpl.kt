@@ -22,6 +22,7 @@ import com.universaldownloader.core.model.DownloadType
 import com.universaldownloader.core.model.ExtractionResult
 import com.universaldownloader.core.model.Platform
 import com.universaldownloader.core.model.VideoInfo
+import com.universaldownloader.core.extractors.GenericExtractorFallback
 import com.universaldownloader.core.extractors.YtDlpEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -51,8 +52,6 @@ class RepositoryImpl(
 
     companion object {
         private val OUTPUT_DIR_KEY = stringPreferencesKey("output_dir_uri")
-        private const val VIDEO_HOST_PATTERN =
-            "(youtube\\.com|youtu\\.be|tiktok\\.com|instagram\\.com|facebook\\.com|fb\\.watch|x\\.com|twitter\\.com|vimeo\\.com)"
         private val URL_REGEX = Regex("https?://[^\\s\"'<>]+", RegexOption.IGNORE_CASE)
 
         /**
@@ -265,9 +264,8 @@ class RepositoryImpl(
         dataStore.data.map { prefs -> prefs[OUTPUT_DIR_KEY] }
 
     /**
-     * Lê o clipboard e devolve a primeira URL de vídeo encontrada
-     * (YouTube, TikTok, Instagram, Facebook, X, Vimeo ou arquivo direto).
-     * Null quando não há texto ou não há URL de vídeo.
+     * Lê o clipboard e devolve o primeiro link http(s) encontrado, de
+     * QUALQUER site (v1.0.10). Null quando não há texto ou não há link.
      */
     override suspend fun detectClipboardLink(): String? = withContext(Dispatchers.Main) {
         runCatching {
@@ -275,13 +273,11 @@ class RepositoryImpl(
             if (!clipboard.hasPrimaryClip()) return@runCatching null
             val text = clipboard.primaryClip?.getItemAt(0)?.coerceToText(appContext)?.toString()
                 ?: return@runCatching null
+            // v1.0.10 (amendment): any http(s) link — no site list (the app
+            // is universal; yt-dlp decides whether the page has media).
             URL_REGEX.findAll(text)
                 .map { it.value.trimEnd('.', ',', ')', ']', ';') }
-                .firstOrNull { candidate ->
-                    val lower = candidate.lowercase()
-                    lower.contains(Regex(VIDEO_HOST_PATTERN)) ||
-                        listOf(".mp4", ".webm", ".mov", ".m3u8").any { lower.substringBefore("?").endsWith(it) }
-                }
+                .firstOrNull { candidate -> GenericExtractorFallback.isWebUrl(candidate) }
         }.getOrNull()
     }
 

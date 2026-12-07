@@ -33,10 +33,8 @@ import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material3.Icon
@@ -627,8 +625,8 @@ private data class NavTab(
 
 private val NavTabs = listOf(
     NavTab("Início", Icons.Outlined.Home, Icons.Filled.Home),
-    NavTab("Navegador", Icons.Outlined.Language, Icons.Filled.Language),
-    NavTab("Contas", Icons.Outlined.AccountCircle, Icons.Filled.AccountCircle)
+    NavTab("Navegador", Icons.Outlined.Language, Icons.Filled.Language)
+    // v1.0.10: a aba "Contas" foi removida (o app não tem contas).
 )
 
 /**
