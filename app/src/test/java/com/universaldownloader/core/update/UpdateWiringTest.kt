@@ -15,10 +15,10 @@ class UpdateWiringTest {
     private val app: File = listOfNotNull(
         System.getProperty("ud.src")?.let { File(it).parentFile?.parentFile?.parentFile },
         File("."), File("app")
-    ).map { it.absoluteFile }
+    ).map { it.canonicalFile }
         .first { File(it, "build.gradle.kts").isFile && File(it, "src/main/AndroidManifest.xml").isFile }
 
-    /** The repo root (the module dir's parent). absoluteFile above is what makes parentFile non-null. */
+    /** The repo root (the module dir's parent). canonicalFile above is what makes parentFile the real parent: absoluteFile keeps a trailing "/." whose parent is the module dir itself. */
     private val root: File get() = app.parentFile ?: app
 
     private fun read(path: String) = File(app, path).readText()
