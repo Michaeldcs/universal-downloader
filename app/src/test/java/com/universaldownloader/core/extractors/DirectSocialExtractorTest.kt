@@ -495,14 +495,20 @@ class DirectSocialExtractorTest {
         assertEquals("última falha", (result as ExtractionResult.Failure).message)
     }
 
+    // v1.0.10: the registry NEVER says "Plataforma não suportada" anymore.
+    // A web link that no adapter takes fails only as extraction-failed,
+    // after every attempt (the message says extraction failed, never that
+    // the site is unsupported).
     @Test
-    fun registry_returnsUnsupportedWhenNothingSupports() = runBlocking {
+    fun registry_returnsExtractionFailedWhenNothingSupports() = runBlocking {
         val registry = ExtractorRegistryImpl(
             listOf(StubExtractor("x.com", ExtractionResult.Failure("nunca chamado", canFallback = true)))
         )
         val result = registry.extract("https://example.com/video")
         assertTrue(result is ExtractionResult.Failure)
-        assertTrue((result as ExtractionResult.Failure).message.contains("Plataforma não suportada"))
+        val failure = result as ExtractionResult.Failure
+        assertEquals(GenericExtractorFallback.EXTRACTION_FAILED_MESSAGE, failure.message)
+        assertFalse(failure.message.contains("Plataforma não suportada"))
     }
 
     // ---------------------------------------------------------- ao vivo ---
