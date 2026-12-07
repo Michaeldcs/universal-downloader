@@ -2,6 +2,7 @@ package com.universaldownloader.core.extractors
 
 import android.content.Context
 import android.content.ContextWrapper
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.universaldownloader.core.VideoExtractor
 import com.universaldownloader.core.download.YtDlpDownloader
 import com.universaldownloader.core.extractors.SocialExtractor.Companion.YtFormat
@@ -244,13 +245,25 @@ class UniversalLinkTest {
         System.getProperty("ud.src")?.let(::File), File("src/main/java"), File("app/src/main/java")
     ).first { it.isDirectory }
 
-    private fun format(url: String, ext: String?, height: Int = 0) = YtVideoFormat().apply {
-        this.url = url; this.ext = ext; this.height = height
-    }
+    // VideoFormat/VideoInfo are all-`val` Jackson models (youtubedl-android
+    // 0.18.1): no setters, no constructor args. Fixtures are built the way
+    // the library itself builds them — by deserializing JSON.
+    private val mapper = ObjectMapper()
 
-    private fun genericInfo(vararg formats: YtVideoFormat) = YtVideoInfo().apply {
-        title = "Fixture video"
-        this.formats = ArrayList(formats.toList())
+    private fun jsonString(value: String) = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+    private fun format(url: String, ext: String?, height: Int = 0): YtVideoFormat =
+        mapper.readValue(
+            """{"url":${jsonString(url)},"ext":${ext?.let(::jsonString) ?: "null"},"height":$height}""",
+            YtVideoFormat::class.java
+        )
+
+    private fun genericInfo(vararg formats: YtVideoFormat): YtVideoInfo {
+        val formatsJson = formats.joinToString(",", "[", "]") { mapper.writeValueAsString(it) }
+        return mapper.readValue(
+            """{"title":"Fixture video","formats":$formatsJson}""",
+            YtVideoInfo::class.java
+        )
     }
 
     private class FakeContext : ContextWrapper(null) {

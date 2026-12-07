@@ -134,6 +134,11 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+    // v1.0.10: VideoFormat/VideoInfo (youtubedl-android 0.18.1) are all-`val`
+    // Jackson models with no setters — fixtures can only be built the way
+    // the library itself builds them, by deserializing JSON. Same Jackson
+    // version the library uses (2.11.1, Apache-2.0, free).
+    testImplementation("com.fasterxml.jackson.core:jackson-databind:2.11.1")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
 }
