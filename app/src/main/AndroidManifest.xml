@@ -55,6 +55,34 @@
         </provider>
 
         <!--
+            v1.0.11 — download rápido pela notificação (estilo SnapTube,
+            reimplementado com notificações padrão). Nada exportado.
+            - QuickActionReceiver: botões Colar / Vídeo / Áudio / Baixar e o
+              campo de texto (RemoteInput) da notificação.
+            - ClipboardPasteActivity: invisível; lê a área de transferência
+              ao ganhar foco (única forma permitida no Android 10+) e fecha.
+            - ClipboardWatchService: vigia a área de transferência em segundo
+              plano SÓ no Android 8–9 (no 10+ o sistema bloqueia isso).
+        -->
+        <receiver
+            android:name=".quick.QuickActionReceiver"
+            android:exported="false" />
+
+        <activity
+            android:name=".quick.ClipboardPasteActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:launchMode="singleInstance"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <service
+            android:name=".quick.ClipboardWatchService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!--
             v1.0.5 — CAUSA DO CRASH AO TOCAR EM "BAIXAR".
             O DownloadWorker chama setForeground() com o tipo dataSync. A
             partir do Android 14 (targetSdk 34+), o serviço que o

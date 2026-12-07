@@ -60,7 +60,11 @@ class DownloadWorker(
 
     override suspend fun getForegroundInfo(): ForegroundInfo {
         createChannelIfNeeded()
-        val notification = buildNotification("Baixando vídeo", 0)
+        // v1.0.11: the real title and type (video/audio animation) when known.
+        val entity = runCatching {
+            inputData.getString(KEY_DOWNLOAD_ID)?.let { RepositoryProvider.engine(applicationContext).dao.getById(it) }
+        }.getOrNull()
+        val notification = buildNotification(entity?.title, entity?.let { typeOf(it) } ?: DownloadType.VIDEO, 0)
         return ForegroundInfo(
             notificationId,
             notification,
@@ -99,7 +103,7 @@ class DownloadWorker(
         } ?: return Result.failure(workDataOf("error" to "Download não encontrado."))
         if (entity.status == DownloadStatus.COMPLETED.name) return Result.success()
 
-        val progressReporter = ProgressReporter(dao, id, entity.title)
+        val progressReporter = ProgressReporter(dao, id, entity.title, typeOf(entity))
 
         // Foreground é melhor esforço: se o sistema negar (ex.: permissão
         // de notificação, foreground negado), o download continua em
@@ -137,6 +141,9 @@ class DownloadWorker(
             )
             progressReporter.report(100, finalFile.length(), finalFile.length())
             tempDir.deleteRecursively()
+            // v1.0.11: "downloaded" notification naming where it is listed
+            // (platform folder for videos, "Áudios" for audio).
+            DownloadNotifications.notifyCompleted(applicationContext, id, entity.title, entity.sourceUrl, typeOf(entity))
             return Result.success()
         } catch (e: CancellationException) {
             // Pausa: mantém os parciais para retomar depois.
@@ -159,6 +166,7 @@ class DownloadWorker(
             // FFmpeg nativo): marca FAILED com a mensagem real e retorna
             // failure. Nunca relança: um worker nunca pode derrubar o app.
             android.util.Log.e("DownloadWorker", "Download $id falhou.", t)
+            DownloadNotifications.notifyFailed(applicationContext, id, entity.title, t.message ?: t.javaClass.simpleName)
             runCatching {
                 val current = dao.getById(id)
                 if (current != null) {
@@ -595,16 +603,12 @@ class DownloadWorker(
         }
     }
 
-    private fun buildNotification(title: String, progress: Int): android.app.Notification {
-        return NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-            .setContentTitle(title)
-            .setContentText(if (progress > 0) "Baixando… $progress%" else "Preparando download…")
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setProgress(100, progress, progress == 0)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .build()
-    }
+    /** v1.0.11: title + video/audio animated icon ([DownloadNotifications.progress]). */
+    private fun buildNotification(title: String?, type: DownloadType, progress: Int): android.app.Notification =
+        DownloadNotifications.progress(applicationContext, title, type, progress)
+
+    private fun typeOf(entity: DownloadEntity): DownloadType =
+        runCatching { DownloadType.valueOf(entity.type) }.getOrDefault(DownloadType.VIDEO)
 
     /**
      * Atualiza Room + notificação, com throttle para não sobrecarregar o
@@ -616,7 +620,8 @@ class DownloadWorker(
     private inner class ProgressReporter(
         private val dao: DownloadDao,
         private val downloadId: String,
-        private val title: String
+        private val title: String,
+        private val type: DownloadType
     ) {
         private var lastPercent = -1
         private var lastReportMs = 0L
@@ -663,7 +668,7 @@ class DownloadWorker(
             )
             runCatching {
                 NotificationManagerCompat.from(applicationContext)
-                    .notify(notificationId, buildNotification(title, percent.coerceIn(0, 100)))
+                    .notify(notificationId, buildNotification(title, type, percent.coerceIn(0, 100)))
             }
         }
     }

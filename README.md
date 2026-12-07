@@ -4,10 +4,193 @@ Aplicativo Android (Kotlin + Jetpack Compose) para baixar vídeos e extrair áud
 a partir de links de várias plataformas. Funciona de verdade: identificação real do link,
 download com progresso, junção de vídeo+áudio com FFmpeg e extração de MP3.
 
-> Status: **v1.0.10 (versionCode 11)** — universal links (any http(s)
-> link goes to yt-dlp, generic extractor included), no accounts at all
-> (anonymous only), yt-dlp 2026.12.06 bundled, PO-token-free YouTube client
-> order and a retry that changes the request. History below.
+> Status: **v1.0.11 (versionCode 12)**: downloads grouped into folders by
+> source platform in "Todos", plus downloading straight from a notification
+> (paste a link, choose Vídeo/Áudio, Baixar) with background progress and a
+> "downloaded" notification. Everything from v1.0.10 is kept (universal
+> links, anonymous only, yt-dlp 2026.12.06 bundled). History below.
+
+## v1.0.11 — folders by source platform + download from a notification (2026-12-07)
+
+### What changed for the user
+- **"Todos"** now shows **folders**, one per source platform, instead of
+  one flat list: "YouTube • 12 vídeos", "X • 1 vídeo", and so on. Tapping a
+  folder opens that platform's videos (newest first). The arrow at the top
+  of an open folder goes back to the folder list, and so does tapping a
+  filter chip.
+- **"Vídeos"**: all videos in one flat list, as before.
+- **"Áudios"**: unchanged. Its filter line is byte-for-byte the same, and
+  a unit test checks that.
+- **Only videos go into folders.** Audio downloads appear only under
+  "Áudios", as before.
+- A folder appears by itself with the first video from that platform and
+  disappears when its last video is removed.
+- Downloads still in progress appear under "Baixando agora", as before. They
+  join their folder when they leave that section.
+
+### Folder-name rule (`core/model/SourceFolders.kt`)
+1. If the link's host is listed in `SourceFolders.PLATFORMS` (exact host or
+   any subdomain), the folder is named after that platform. Covered:
+   YouTube, Facebook, Instagram, X, TikTok, Pinterest (any country domain),
+   Vimeo, Dailymotion, Reddit, Twitch, Threads, Kwai, Bilibili, SoundCloud,
+   Bluesky, Rumble, Streamable, Tumblr, LinkedIn and Kick. The platforms'
+   own video hosts (googlevideo.com, twimg.com, fbcdn.net, pinimg.com, …)
+   are included for direct-file links. **Adding a platform is one line.**
+2. Otherwise the folder is the site's **domain**, lowercase, without
+   `www.`/`m.`/`mobile.`. Two-part country suffixes are kept, e.g.
+   `https://videos.site.com.br/x` → `site.com.br`.
+3. If there is no sensible name (not a web link, an IP address, `localhost`,
+   a one-word host), the folder is **"Outros"**.
+
+Look-alike hosts are not mistaken for platforms: `notyoutube.com` stays
+`notyoutube.com`, and `youtube.com.evil.example` becomes `evil.example`.
+
+### Where the folder comes from
+The folder is **derived from the source link that Room already saves for
+every download** (`sourceUrl`). No new database column and no migration.
+So downloads made before v1.0.11 are grouped immediately, with no
+re-download, and folders survive restarts. A persisted platform field was
+considered and rejected: it would need a migration and a backfill, and
+would add nothing.
+
+### What was deliberately not changed
+- **System back button:** an open folder closes with the arrow on the
+  screen, not with the system back button. The Home and Browser pages sit
+  in one pager, and a back handler on Home could take the Browser's back
+  press. So the v1.0.9 back/PiP behaviour stays exactly as it was.
+- **Everything else is the same as v1.0.10:** Liquid Glass components
+  (the folders reuse `GlassSurface` and `GlassIconButton`), QualityPolicy
+  720p floor / 2160p cap, anonymous-only downloads, video/audio only, no
+  DRM circumvention, and no new dependency.
+
+### Download from a notification (SnapTube-style, reimplemented)
+SnapTube was used only as a behaviour reference. Nothing was copied; the
+mechanism is built from standard Android APIs: NotificationCompat,
+RemoteInput, notification buttons, a BroadcastReceiver, a foreground
+service (Android 8–9 only) and WorkManager.
+
+**How it works**
+1. **The link reaches the notification.**
+   - **Android 8–9:** while the app is in the background, a small service
+     watches the clipboard. Copying a **link** in any app pops up
+     "Link copiado" with *Colar* / *Outro link* / *Fechar*. Copied text with
+     no link shows nothing.
+   - **Android 10 and newer:** when you leave the app, a quiet
+     "Baixar um link" notification is posted. *Colar link* reads the
+     clipboard; *Digitar link* opens a text field in the notification, where
+     the keyboard's own clipboard can paste the link. (Why this differs:
+     see the limits below.)
+2. **Choose before downloading.** Once a link is pasted, the notification
+   shows *○ Vídeo*, *○ Áudio* and *⬇ Baixar*. Nothing is selected by
+   default, and the selected option shows ●.
+   - Tapping *Baixar* with no choice shows "Escolha Vídeo ou Áudio antes de
+     baixar" and downloads nothing.
+   - Text that isn't a link shows "Isto não é um link" and downloads
+     nothing.
+3. **Background download.** *Baixar* analyses the link in the background
+   (the same anonymous extraction as the app). It then queues the download
+   with the app's default quality: 1080p, else the best between 720p and
+   1080p, else the best offered (inside the 720p floor / 2160p cap); or MP3
+   at 192 kbps. The app is never opened. Its progress notification shows the
+   app icon, the title (the file name if that is all that is known) and a
+   progress bar, with a **video** animated icon (screen with a moving bar)
+   or an **audio** one (equalizer).
+4. **"Downloaded" notification.**
+   - A video says "Vídeo baixado: <title> — na pasta YouTube", using
+     `SourceFolders.folderNameFor(sourceUrl)`.
+   - Audio says "Áudio baixado: <title> — em Áudios". Audio still never goes
+     into platform folders, the same rule as the "Todos" view.
+   - A failure gets a "Falha no download" notification with the reason.
+   - These completion and failure notifications now appear for **every**
+     download, including ones started in the app.
+5. **Filing.** A quick download is stored exactly like an in-app one (same
+   source link), so it appears in its platform folder automatically.
+
+**Code layout**
+- Pure, unit-tested logic: `core/quick/QuickDownload.kt`. It covers URL
+  extraction, VIDEO/AUDIO parsing (no default), the state machine, the
+  buttons per state (never more than Android's 3), the notification texts,
+  the progress-title fallback, the completion folder, the default qualities
+  and the state codec.
+- Android glue: `quick/` (QuickDownloadNotifier, QuickActionReceiver,
+  ClipboardPasteActivity, ClipboardWatchService, QuickStartWorker) and
+  `core/download/DownloadNotifications.kt`. The quick notification's state
+  is saved in SharedPreferences, so it survives the process being killed.
+
+**Permissions and service behaviour**
+- `POST_NOTIFICATIONS` (Android 13+) was already requested. Without it no
+  notification appears, and quick download cannot be used. In-app downloads
+  still work.
+- New components, none exported: `QuickActionReceiver`,
+  `ClipboardPasteActivity`, `ClipboardWatchService`
+  (`foregroundServiceType="dataSync"`, started only on Android 8–9 while the
+  app is in the background, stopped when it is opened).
+- Notification channels: "Download rápido" (quiet), "Link copiado" (may pop
+  up), "Downloads" (progress, unchanged) and "Downloads concluídos". Each
+  can be turned off in the system settings.
+
+**What Android allows, and the exact differences from the request**
+- **Copying in another app cannot be detected automatically on Android 10+.**
+  Since Android 10, only the app in front (or the keyboard) can read the
+  clipboard; a background service gets nothing. So on 10+ there is no
+  automatic pop-up after copying. The closest standard equivalent is the
+  "Baixar um link" notification, posted when you leave the app.
+  - *Colar link* briefly opens an invisible screen. It is the only way
+    Android lets an app read the clipboard, and it closes immediately.
+  - *Digitar link* uses the notification's text field.
+  - The automatic "copied a link" pop-up works only on Android 8–9.
+- **Android 12+ shows its own toast** ("… colou da área de transferência")
+  when *Colar link* reads the clipboard. Apps cannot suppress it.
+- **The notification is buttons, not a screen.** VIDEO/AUDIO are two
+  buttons whose labels show ● for the selected one; a notification cannot
+  show radio buttons. At most 3 buttons are allowed, so the link cannot be
+  edited in the same step as choosing.
+- **"Yellow" download button.** The notification's accent colour is set to
+  yellow (#FFC107). Whether a button is drawn yellow depends on the Android
+  version and the phone maker; many draw buttons in their own style.
+- **Animations.** Android 12+ does not support custom animations inside
+  notifications. The video/audio icons are animated status-bar icons
+  (`animation-list`). Many phones animate them, but it is not guaranteed;
+  the progress bar is the standard, reliable animation. No custom
+  notification layout (RemoteViews) is used.
+- **The quick notification hands over to the download notification.**
+  Once *Baixar* has queued the download, the quick notification is replaced
+  by the download's own progress notification (a separate notification),
+  not changed in place.
+- **Android 10+ posts the entry notification every time you leave the
+  app.** Swipe it away, or turn off the "Download rápido" channel, if you
+  don't want it.
+
+### Verification (honest)
+- Ran here (Kotlin 2.0.20 + stubs, no Android SDK): **121 tests, all
+  pass**: QuickDownloadTest 15 (new), QuickDownloadWiringTest 4 (new,
+  source checks of the glue), SourceFoldersTest 8 (new), UniversalLinkTest 9 (the CI-fixed
+  Jackson version from commit 44549ae), YouTubeBotCheckTest 11,
+  AnonymousRequestTest 5, NoAccountsPolicyTest 4, BrowserPipPolicyTest 8,
+  YtDlpPrimaryTest 8, YtDlpDownloaderTest 15, YtDlpEngineTest 17,
+  YtDlpDisabledFallbackTest 6, RepositoryStreamSelectionTest 11.
+- The test stubs of `VideoInfo`/`VideoFormat` are now all-`val` Jackson
+  models, like the real youtubedl-android 0.18.1 classes. The earlier stubs
+  had setters, which hid the bug CI caught in v1.0.10.
+- **Not compiled here:** `HomeScreen.kt` (Compose), the whole `quick/`
+  package, `DownloadNotifications.kt`, the `DownloadWorker`/`MainActivity`
+  changes, the manifest and the drawables (no Android SDK). None of the
+  notification, service or UI code has been seen running. CI
+  (`./gradlew assembleDebug testDebugUnitTest`) is the compile proof, and a
+  real phone is the behaviour proof.
+- **Still to test on a phone:**
+  - copying a link in another app (Android 8–9 pop-up; Android 10+ entry
+    notification);
+  - *Colar link* / *Digitar link*;
+  - choosing VIDEO/AUDIO and *Baixar* without a choice;
+  - the background progress and its video/audio icon animation;
+  - the "downloaded" notification naming the folder;
+  - the folders screen.
+- **Not run here:** DownloaderTest, DownloadReproductionTest,
+  DirectSocialExtractorTest, LinkResolverTest and ExtractionRealTest. They
+  need the real OkHttp library, sockets or network.
+- CI's live extraction tests run from a datacenter IP, which YouTube
+  bot-checks. The real phone test is still pending.
 
 ## v1.0.10 — universal links, anonymous only, Accounts removed, Shorts bot-check work (2026-12-06)
 

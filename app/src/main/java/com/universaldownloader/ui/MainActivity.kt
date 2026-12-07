@@ -163,11 +163,18 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
         if (!inPip) browserController.pauseAll()
+        // v1.0.11: quick download from the notification while the app is in
+        // the background (watcher on Android 8–9, entry notification on 10+).
+        if (!inPip && !isChangingConfigurations) {
+            runCatching { com.universaldownloader.quick.QuickDownloadNotifier.onAppBackground(this) }
+        }
     }
 
     override fun onStart() {
         super.onStart()
         browserController.resumeActive()
+        // v1.0.11: the app is visible — its own clipboard banner takes over.
+        runCatching { com.universaldownloader.quick.QuickDownloadNotifier.onAppForeground(this) }
     }
 
     /**

@@ -22,6 +22,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import com.universaldownloader.ui.glass.GlassIconButton
+import com.universaldownloader.core.model.SourceFolders
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
@@ -679,13 +685,27 @@ private fun OutputDirRow(
 
 private enum class RecentFilter { ALL, VIDEO, AUDIO }
 
-/** Lista de downloads recentes, com filtro Vídeos / Áudios. */
+/**
+ * Lista de downloads recentes, com filtro Todos / Vídeos / Áudios.
+ *
+ * v1.0.11: "Todos" mostra PASTAS por plataforma de origem (YouTube,
+ * Facebook, X, …, ou o domínio do site), cada uma com a contagem
+ * ("YouTube • 12 vídeos"); tocar numa pasta abre os vídeos dela. As pastas
+ * vêm de [SourceFolders.groupVideos], derivadas do link de origem salvo no
+ * Room (sobrevivem ao reinício, incluem downloads antigos). Só vídeos vão
+ * para as pastas. "Vídeos" e "Áudios" não mudaram.
+ *
+ * A pasta fecha pela seta na tela (ou trocando de filtro). O botão voltar
+ * do sistema NÃO foi ligado a isso de propósito: o comportamento de
+ * voltar/PiP da v1.0.9 continua exatamente igual.
+ */
 @Composable
 private fun RecentDownloadsSection(
     downloads: List<DownloadItem>,
     viewModel: MainViewModel
 ) {
     var filter by remember { mutableStateOf(RecentFilter.ALL) }
+    var openFolder by rememberSaveable { mutableStateOf<String?>(null) }
     Text(
         text = "Downloads recentes",
         style = MaterialTheme.typography.titleMedium,
@@ -696,33 +716,105 @@ private fun RecentDownloadsSection(
         GlassChip(
             label = "Todos",
             selected = filter == RecentFilter.ALL,
-            onClick = { filter = RecentFilter.ALL }
+            onClick = { filter = RecentFilter.ALL; openFolder = null }
         )
         GlassChip(
             label = "Vídeos",
             selected = filter == RecentFilter.VIDEO,
-            onClick = { filter = RecentFilter.VIDEO }
+            onClick = { filter = RecentFilter.VIDEO; openFolder = null }
         )
         GlassChip(
             label = "Áudios",
             selected = filter == RecentFilter.AUDIO,
-            onClick = { filter = RecentFilter.AUDIO }
+            onClick = { filter = RecentFilter.AUDIO; openFolder = null }
         )
     }
-    val visible = when (filter) {
-        RecentFilter.ALL -> downloads
-        RecentFilter.VIDEO -> downloads.filter { it.type == DownloadType.VIDEO }
-        RecentFilter.AUDIO -> downloads.filter { it.type == DownloadType.AUDIO }
-    }
-    if (visible.isEmpty()) {
-        Text(
-            text = "Nenhum download ainda. Cole um link acima para começar.",
-            color = TextSecondary
-        )
-    } else {
-        visible.forEach { item ->
-            DownloadRow(item = item, viewModel = viewModel, showProgress = false)
+    if (filter == RecentFilter.ALL) {
+        val folders = SourceFolders.groupVideos(downloads)
+        val folder = folders.firstOrNull { it.name == openFolder }
+        when {
+            folder != null -> {
+                FolderHeader(folder = folder, onBack = { openFolder = null })
+                folder.items.forEach { item ->
+                    DownloadRow(item = item, viewModel = viewModel, showProgress = false)
+                }
+            }
+            folders.isEmpty() -> Text(
+                text = "Nenhum vídeo ainda. Cole um link acima para começar.",
+                color = TextSecondary
+            )
+            else -> folders.forEach { f ->
+                FolderRow(folder = f, onClick = { openFolder = f.name })
+            }
         }
+    } else {
+        val visible = when (filter) {
+            RecentFilter.ALL -> downloads
+            RecentFilter.VIDEO -> downloads.filter { it.type == DownloadType.VIDEO }
+            RecentFilter.AUDIO -> downloads.filter { it.type == DownloadType.AUDIO }
+        }
+        if (visible.isEmpty()) {
+            Text(
+                text = "Nenhum download ainda. Cole um link acima para começar.",
+                color = TextSecondary
+            )
+        } else {
+            visible.forEach { item ->
+                DownloadRow(item = item, viewModel = viewModel, showProgress = false)
+            }
+        }
+    }
+}
+
+/** v1.0.11: uma pasta de plataforma no "Todos" (nome • contagem). */
+@Composable
+private fun FolderRow(folder: SourceFolders.Folder, onClick: () -> Unit) {
+    GlassSurface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        frosted = false,
+        tint = Color.White.copy(alpha = 0.05f),
+        pressable = true,
+        onClick = onClick
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.Folder, contentDescription = null, tint = Color.White.copy(alpha = 0.85f))
+            Text(
+                text = SourceFolders.title(folder),
+                color = TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(Icons.Default.ChevronRight, contentDescription = "Abrir", tint = TextSecondary)
+        }
+    }
+}
+
+/** v1.0.11: cabeçalho da pasta aberta, com a seta para voltar às pastas. */
+@Composable
+private fun FolderHeader(folder: SourceFolders.Folder, onBack: () -> Unit) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        GlassIconButton(
+            icon = Icons.Default.ChevronLeft,
+            contentDescription = "Voltar às pastas",
+            onClick = onBack
+        )
+        Text(
+            text = SourceFolders.title(folder),
+            color = TextPrimary,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

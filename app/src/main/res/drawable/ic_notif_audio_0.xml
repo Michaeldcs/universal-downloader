@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v1.0.11 audio download frame 0: equalizer bars -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3,15h3v6h-3z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M8,9h3v12h-3z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M13,12h3v9h-3z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M18,17h3v4h-3z" />
+</vector>

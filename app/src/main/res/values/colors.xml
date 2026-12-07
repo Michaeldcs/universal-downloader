@@ -5,4 +5,6 @@
     <color name="surface_dark">#12161F</color>
     <color name="accent_soft">#9DB9E8</color>
     <color name="text_secondary">#9AA3B2</color>
+    <!-- v1.0.11: accent of the download notifications (yellow "Baixar"). -->
+    <color name="notification_accent">#FFC107</color>
 </resources>
