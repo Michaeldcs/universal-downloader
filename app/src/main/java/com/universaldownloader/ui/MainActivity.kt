@@ -167,6 +167,8 @@ class MainActivity : ComponentActivity() {
         // the background (watcher on Android 8–9, entry notification on 10+).
         if (!inPip && !isChangingConfigurations) {
             runCatching { com.universaldownloader.quick.QuickDownloadNotifier.onAppBackground(this) }
+            // v1.1.0: a ready app update may install now that the app is off screen.
+            runCatching { com.universaldownloader.update.AppUpdater.onAppBackground(this) }
         }
     }
 
@@ -175,6 +177,7 @@ class MainActivity : ComponentActivity() {
         browserController.resumeActive()
         // v1.0.11: the app is visible — its own clipboard banner takes over.
         runCatching { com.universaldownloader.quick.QuickDownloadNotifier.onAppForeground(this) }
+        com.universaldownloader.update.AppUpdater.onAppForeground()
     }
 
     /**

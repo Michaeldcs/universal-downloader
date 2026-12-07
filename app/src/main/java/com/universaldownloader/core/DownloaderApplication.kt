@@ -33,5 +33,7 @@ class DownloaderApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         YtDlpEngine.get(this).start()
+        // v1.1.0: APK self-update from the GitHub releases (daily check, gated).
+        runCatching { com.universaldownloader.update.AppUpdater.onAppCreate(this) }
     }
 }

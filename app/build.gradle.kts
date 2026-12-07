@@ -5,6 +5,58 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+// ---------------------------------------------------------------------------
+// v1.1.0 — RELEASE SIGNING with a STABLE keystore (needed so each new APK can
+// install over the previous one and the app can update itself).
+// Values come from, in order:
+//   1. keystore.properties at the project root (local builds; git-ignored):
+//        storeFile=/absolute/or/relative/path/universal-downloader-release.jks
+//        storePassword=...
+//        keyAlias=universaldownloader
+//        keyPassword=...
+//   2. Environment variables (GitHub Actions, filled from repository secrets):
+//        UD_KEYSTORE_PATH, UD_KEYSTORE_PASSWORD, UD_KEY_ALIAS, UD_KEY_PASSWORD
+// No keystore or password is ever committed. A release build WITHOUT these
+// values FAILS with a clear message — it never falls back to a debug key.
+// Debug builds and unit tests do not need them.
+// ---------------------------------------------------------------------------
+val keystoreProperties = java.util.Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
+}
+
+fun releaseSigningValue(propertyKey: String, envKey: String): String? =
+    keystoreProperties.getProperty(propertyKey)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv(envKey)?.trim()?.takeIf { it.isNotEmpty() }
+
+val releaseStorePath = releaseSigningValue("storeFile", "UD_KEYSTORE_PATH")
+val releaseStorePassword = releaseSigningValue("storePassword", "UD_KEYSTORE_PASSWORD")
+val releaseKeyAlias = releaseSigningValue("keyAlias", "UD_KEY_ALIAS")
+val releaseKeyPassword = releaseSigningValue("keyPassword", "UD_KEY_PASSWORD")
+val releaseStoreFile = releaseStorePath?.let { rootProject.file(it) }
+val missingReleaseSigning = buildList {
+    if (releaseStoreFile == null) add("keystore file (storeFile / UD_KEYSTORE_PATH)")
+    else if (!releaseStoreFile.isFile) add("keystore file not found at ${releaseStoreFile.path}")
+    if (releaseStorePassword == null) add("storePassword / UD_KEYSTORE_PASSWORD")
+    if (releaseKeyAlias == null) add("keyAlias / UD_KEY_ALIAS")
+    if (releaseKeyPassword == null) add("keyPassword / UD_KEY_PASSWORD")
+}
+val releaseSigningReady = missingReleaseSigning.isEmpty()
+
+gradle.taskGraph.whenReady {
+    val wantsRelease = allTasks.any {
+        it.project == project && it.name in setOf("assembleRelease", "packageRelease", "bundleRelease")
+    }
+    if (wantsRelease && !releaseSigningReady) {
+        throw GradleException(
+            "Release signing is not configured, so no release APK was built (a debug-signed " +
+                "release would break app updates). Missing: " + missingReleaseSigning.joinToString("; ") +
+                ". Add keystore.properties locally or the GitHub secrets UD_KEYSTORE_BASE64, " +
+                "UD_KEYSTORE_PASSWORD, UD_KEY_ALIAS, UD_KEY_PASSWORD (see README, v1.1.0)."
+        )
+    }
+}
+
 android {
     namespace = "com.universaldownloader"
     compileSdk = 35
@@ -16,16 +68,29 @@ android {
         applicationId = "com.universaldownloader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.0.11"
+        versionCode = 14
+        versionName = "1.1.0"
 
         vectorDrawables {
             useSupportLibrary = true
         }
     }
 
+    signingConfigs {
+        create("release") {
+            if (releaseSigningReady) {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
+            // v1.1.0: stable release key (see the signing block at the top).
+            signingConfig = if (releaseSigningReady) signingConfigs.getByName("release") else null
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

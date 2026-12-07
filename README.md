@@ -4,11 +4,186 @@ Aplicativo Android (Kotlin + Jetpack Compose) para baixar vídeos e extrair áud
 a partir de links de várias plataformas. Funciona de verdade: identificação real do link,
 download com progresso, junção de vídeo+áudio com FFmpeg e extração de MP3.
 
-> Status: **v1.0.11 (versionCode 12)**: downloads grouped into folders by
-> source platform in "Todos", plus downloading straight from a notification
-> (paste a link, choose Vídeo/Áudio, Baixar) with background progress and a
-> "downloaded" notification. Everything from v1.0.10 is kept (universal
-> links, anonymous only, yt-dlp 2026.12.06 bundled). History below.
+> Status: **v1.1.0 (versionCode 14)**: the app updates itself from the
+> GitHub releases (signed release APK with a stable key). Everything from
+> v1.0.11 is kept. History below.
+
+## v1.1.0 — automatic app updates + stable release signing (2026-12-07)
+
+### How the auto-update works
+1. **Check, about once a day.** On app start and from a daily background
+   job, the app asks GitHub
+   `https://api.github.com/repos/Michaeldcs/universal-downloader/releases/latest`.
+   - It is anonymous and free: no token, no cookie, no login, no paid
+     service.
+   - Checks are limited to one per 24 h (`UpdatePolicy.shouldCheck`). The
+     anonymous GitHub API allows 60 requests per hour per IP, far above
+     this.
+   - It reads `tag_name` and picks the `.apk` asset. Drafts, pre-releases
+     and APK links that are not this repo's own release downloads on
+     github.com are ignored.
+   - Versions are compared as **numbers** (`1.1.0 > 1.0.11`), never as
+     text.
+2. **Download in the background**, on **Wi-Fi / unmetered networks only**,
+   so mobile data is never spent. The APK is large (it bundles yt-dlp,
+   Python and FFmpeg), and Android stops a background job after
+   10 minutes, so the download **resumes** where it stopped. Before use,
+   the file is checked:
+   - it is complete;
+   - it is the same package (`com.universaldownloader`);
+   - its versionCode is higher;
+   - on Android 9+, it has the **same signing certificate** as the
+     installed app. If not, the user is told why, and that version is not
+     retried.
+3. **Install with PackageInstaller**, never in the middle of a download:
+   - **A download queued or running blocks the install.** So does a quick
+     download being prepared. The install restarts the app, which would
+     kill the download, so it waits; it is retried when a download finishes
+     and whenever the app goes to the background. Even tapping "Instalar"
+     waits for the download.
+   - **While the app is on screen, it does not install by itself**, because
+     installing closes the app. It shows "Atualização pronta — toque para
+     instalar" and installs when you leave the app, or at once if you tap.
+
+### What Android allows (plainly)
+- **A normal app cannot install an update silently on Android 8–11.** The
+  system always shows its own confirmation. The app is built so that this
+  is exactly **one confirmation**:
+  - shown directly if the app is on screen;
+  - otherwise a notification "Atualização pronta — toque para confirmar"
+    (Android blocks background apps from opening screens).
+- **Android 12+:** the app asks for `USER_ACTION_NOT_REQUIRED`, which
+  Android grants to an app **updating itself** after the user has allowed
+  "install unknown apps" for it. The update may then install with no
+  prompt. Android decides; if it still asks, it is one tap.
+- **Once only: "Permitir desta fonte".** The first time, Android requires
+  the user to allow this app to install apps (Settings → "Instalar apps
+  desconhecidos"). The app shows a notification that opens that screen.
+- **After an update the app is closed and not reopened automatically.**
+  Open it again to use the new version.
+- `REQUEST_INSTALL_PACKAGES` is restricted on Google Play. This app is
+  distributed through GitHub, where it is fine.
+
+### New code
+- `core/update/UpdateLogic.kt` (pure, unit-tested): version parsing and
+  numeric comparison, the release-JSON parser (`MiniJson`, so no new
+  dependency; Android's `org.json` cannot run in JVM tests), APK-asset
+  selection and URL check, the once-a-day check gate, and the install gate.
+- `update/` (Android): `AppUpdater` (check, resumable download, APK
+  verification, PackageInstaller session, notifications), `UpdateWorker`
+  (CHECK / DOWNLOAD / INSTALL jobs) and `UpdateInstallReceiver` (not
+  exported: "Instalar" taps and installer results).
+- Hooks: `DownloaderApplication.onCreate` (schedule and check),
+  `MainActivity.onStart/onStop` (on screen / off screen) and
+  `DownloadWorker` (a download finished, so a waiting install may run).
+- Manifest: `REQUEST_INSTALL_PACKAGES` and the receiver. A FileProvider is
+  not needed: the APK is streamed into the PackageInstaller session.
+- The yt-dlp self-update (`YtDlpEngine.maybeUpdateYtDlp`, daily) is
+  **unchanged**. There are no other changes: no feature, screen, icon, app
+  name, package name or dependency was touched.
+
+### Release signing (STABLE key): exact setup
+Every APK must be signed with the **same** key, or Android refuses to
+install it over the previous one, and auto-update cannot work. Until now
+CI built **debug** APKs, signed with a throwaway key generated on every
+run. From v1.1.0, CI builds a **release** APK signed with your own key.
+
+**1. Create the keystore (once, on your computer; requires a JDK):**
+```bash
+keytool -genkeypair -v \
+  -keystore universal-downloader-release.jks \
+  -alias universaldownloader \
+  -keyalg RSA -keysize 4096 -validity 36500 \
+  -dname "CN=Universal Downloader, O=Michaeldcs, C=BR"
+```
+It asks for a keystore password (choose a strong one). With current JDKs
+the keystore is PKCS12, and the key password is the **same** as the
+keystore password (keytool does not ask for it separately). **Keep the `.jks` file and the passwords safe and
+backed up.** If they are lost, no future update can install over the
+existing app.
+
+**2. Turn the keystore into one base64 line:**
+- Linux: `base64 -w 0 universal-downloader-release.jks > keystore.b64`
+- macOS: `base64 -i universal-downloader-release.jks -o keystore.b64`
+- Windows PowerShell:
+  `[Convert]::ToBase64String([IO.File]::ReadAllBytes("universal-downloader-release.jks")) | Set-Content keystore.b64`
+
+**3. Add four repository secrets.** On GitHub: repository → **Settings →
+Secrets and variables → Actions → New repository secret**.
+
+| Secret name | Content |
+|---|---|
+| `UD_KEYSTORE_BASE64` | the whole content of `keystore.b64` (one line) |
+| `UD_KEYSTORE_PASSWORD` | the keystore password from step 1 |
+| `UD_KEY_ALIAS` | `universaldownloader` (the `-alias` from step 1) |
+| `UD_KEY_PASSWORD` | the key password (with a PKCS12 keystore, the same as the keystore password) |
+
+**4. How the workflow uses them** (`.github/workflows/build-apk.yml`, job
+`build`):
+1. It decodes `UD_KEYSTORE_BASE64` into `$RUNNER_TEMP/release.jks` (outside
+   the repository) and sets `UD_KEYSTORE_PATH`.
+2. It runs `./gradlew assembleRelease` with the other three secrets as
+   environment variables, which `app/build.gradle.kts` reads.
+3. It checks the APK with `apksigner verify` and uploads it as the artifact
+   **`UniversalDownloader-v1.1.0`** (the name comes from `versionName`).
+4. On a pushed tag `v*` (for example `git tag v1.1.0 && git push origin
+   v1.1.0`), it also **publishes the GitHub Release** with
+   `UniversalDownloader-v1.1.0.apk`. That release is what the app's
+   updater reads. The tag must equal `versionName`, or the job fails.
+- If a secret is missing, the job **fails with a clear error**. The Gradle
+  build never falls back to a debug key for a release APK.
+- The `live-tests` job (`testDebugUnitTest`) needs no secrets and is
+  unchanged.
+
+**Local release builds:** create `keystore.properties` in the project root
+(it is git-ignored, like `*.jks`):
+```
+storeFile=/path/to/universal-downloader-release.jks
+storePassword=...
+keyAlias=universaldownloader
+keyPassword=...
+```
+
+**Once only: uninstall the debug build.** The installed debug APK (v1.0.11
+or older) is signed with a different key, so Android will not install the
+release APK over it. Uninstall the app once and install
+`UniversalDownloader-v1.1.0.apk`. This **erases the download history**
+(the list in the app); files already saved to the phone stay where they
+are. After that, every newer release installs over it automatically.
+
+**To ship the next update:** raise `versionCode` and `versionName` (for
+example 15 / "1.1.1"), push to `main`, then push the tag `v1.1.1`. Phones
+on v1.1.0+ pick it up within about a day, on Wi-Fi.
+
+### Verification (honest)
+- Ran here (Kotlin 2.0.20 + stubs, no Android SDK): **135 tests, all
+  pass**:
+  - UpdateLogicTest 9 (new): numeric versions, release JSON and APK
+    choice, foreign/draft/pre-release rejection, once-a-day gate, the
+    "never during a download" gate, file checks, JSON parser;
+  - UpdateWiringTest 5 (new): source checks of version, signing,
+    workflow, manifest and hooks;
+  - the 121 tests of v1.0.11.
+- The **signing block of `app/build.gradle.kts` was run here** in a plain
+  Gradle 8.14.3 project, with stand-in `assembleDebug`/`assembleRelease`
+  tasks:
+  - debug builds without secrets;
+  - a release build without secrets fails with the message above;
+  - a missing keystore file is reported;
+  - environment variables and `keystore.properties` both work.
+- The workflow YAML parses, and its version extraction returns `1.1.0`.
+- **Not proven here:**
+  - the real AGP release build and signing, the `apksigner` step and
+    release publishing: CI with the secrets is the proof;
+  - all Android update code (`update/`, hooks, manifest), which was not
+    compiled here (no Android SDK);
+  - the whole flow on a real phone: the check, the Wi-Fi download and
+    resume, the "Permitir desta fonte" step, the confirmation (or no
+    prompt on Android 12+), waiting for an active download, and the update
+    installing over v1.1.0. This needs v1.1.0 installed and a newer
+    release (for example v1.1.1) published.
+- The same 39 network/OkHttp tests as before cannot run here. CI's live
+  tests still run from a datacenter IP.
 
 ## v1.0.11 — folders by source platform + download from a notification (2026-12-07)
 

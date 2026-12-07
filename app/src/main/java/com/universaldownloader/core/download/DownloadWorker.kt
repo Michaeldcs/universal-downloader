@@ -144,6 +144,8 @@ class DownloadWorker(
             // v1.0.11: "downloaded" notification naming where it is listed
             // (platform folder for videos, "Áudios" for audio).
             DownloadNotifications.notifyCompleted(applicationContext, id, entity.title, entity.sourceUrl, typeOf(entity))
+            // v1.1.0: an app update waiting for this download may install now.
+            com.universaldownloader.update.AppUpdater.onDownloadFinished(applicationContext)
             return Result.success()
         } catch (e: CancellationException) {
             // Pausa: mantém os parciais para retomar depois.
@@ -167,6 +169,7 @@ class DownloadWorker(
             // failure. Nunca relança: um worker nunca pode derrubar o app.
             android.util.Log.e("DownloadWorker", "Download $id falhou.", t)
             DownloadNotifications.notifyFailed(applicationContext, id, entity.title, t.message ?: t.javaClass.simpleName)
+            com.universaldownloader.update.AppUpdater.onDownloadFinished(applicationContext)
             runCatching {
                 val current = dao.getById(id)
                 if (current != null) {

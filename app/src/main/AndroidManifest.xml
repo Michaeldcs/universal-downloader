@@ -7,6 +7,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- v1.1.0: app self-update (PackageInstaller). The user still allows
+         "install unknown apps" for this app once in the system settings. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
@@ -66,6 +69,15 @@
         -->
         <receiver
             android:name=".quick.QuickActionReceiver"
+            android:exported="false" />
+
+        <!--
+            v1.1.0 — atualização automática do APK: toque em "Instalar" e
+            resultado do PackageInstaller (via PendingIntent do próprio app,
+            por isso não precisa ser exportado).
+        -->
+        <receiver
+            android:name=".update.UpdateInstallReceiver"
             android:exported="false" />
 
         <activity
