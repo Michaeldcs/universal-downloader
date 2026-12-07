@@ -1,5 +1,6 @@
 package com.universaldownloader.core.download
 
+import com.universaldownloader.core.extractors.YouTubeBotCheck
 import com.universaldownloader.core.extractors.YtDlpEngine
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
@@ -99,7 +100,9 @@ class YtDlpDownloader(
     private val initialGraceMs: Long = maxOf(DEFAULT_INITIAL_GRACE_MS, stallTimeoutMs),
     private val mergeTimeoutMs: Long = maxOf(DEFAULT_MERGE_TIMEOUT_MS, stallTimeoutMs),
     /** v1.0.8: aria2c disponível (o init dele pode falhar sem derrubar o motor). */
-    private val aria2cAvailable: () -> Boolean = { YtDlpEngine.aria2cReady }
+    private val aria2cAvailable: () -> Boolean = { YtDlpEngine.aria2cReady },
+    /** v1.0.9: pausa entre clientes do YouTube após um bot-check. */
+    private val botCheckRetryDelayMs: Long = YouTubeBotCheck.RETRY_DELAY_MS
 ) {
 
     /**
@@ -118,11 +121,13 @@ class YtDlpDownloader(
         formatIds: String? = null,
         onBytes: suspend (bytes: Long) -> Unit = {},
         onProgress: suspend (percent: Int) -> Unit
-    ): File = withDownloaderFallback(outputDir, VIDEO_PREFIX) { useAria2c ->
-        val request = buildVideoRequest(
-            pageUrl, outputFileTemplate(outputDir, VIDEO_PREFIX), height, formatIds, useAria2c
-        )
-        executeDownload(request, outputDir, VIDEO_PREFIX, onBytes, onProgress)
+    ): File = withPlayerClients(pageUrl, outputDir, VIDEO_PREFIX) { clients ->
+        withDownloaderFallback(outputDir, VIDEO_PREFIX) { useAria2c ->
+            val request = buildVideoRequest(
+                pageUrl, outputFileTemplate(outputDir, VIDEO_PREFIX), height, formatIds, useAria2c, clients
+            )
+            executeDownload(request, outputDir, VIDEO_PREFIX, onBytes, onProgress)
+        }
     }
 
     /**
@@ -138,11 +143,47 @@ class YtDlpDownloader(
         bitrateKbps: Int,
         onBytes: suspend (bytes: Long) -> Unit = {},
         onProgress: suspend (percent: Int) -> Unit
-    ): File = withDownloaderFallback(outputDir, AUDIO_PREFIX) { useAria2c ->
-        val request = buildAudioRequest(
-            pageUrl, outputFileTemplate(outputDir, AUDIO_PREFIX), bitrateKbps, useAria2c
-        )
-        executeDownload(request, outputDir, AUDIO_PREFIX, onBytes, onProgress)
+    ): File = withPlayerClients(pageUrl, outputDir, AUDIO_PREFIX) { clients ->
+        withDownloaderFallback(outputDir, AUDIO_PREFIX) { useAria2c ->
+            val request = buildAudioRequest(
+                pageUrl, outputFileTemplate(outputDir, AUDIO_PREFIX), bitrateKbps, useAria2c, clients
+            )
+            executeDownload(request, outputDir, AUDIO_PREFIX, onBytes, onProgress)
+        }
+    }
+
+    /**
+     * v1.0.9 — no YouTube, tenta os clientes do player em ordem
+     * ([YouTubeBotCheck.attemptsFor]: o que funcionou na análise primeiro,
+     * depois android,web → android → web → padrão do yt-dlp). Só o
+     * bot-check ([BotCheckException]) passa ao próximo cliente; qualquer
+     * outro erro sobe na hora. Fora do YouTube: uma tentativa, sem
+     * `--extractor-args`. Se todos caírem no bot-check, a mensagem final é
+     * a de "confirmação de robô" — nunca "exige login".
+     */
+    private suspend fun withPlayerClients(
+        pageUrl: String,
+        outputDir: File,
+        prefix: String,
+        attempt: suspend (clients: String?) -> File
+    ): File {
+        if (!YouTubeBotCheck.isYouTubeUrl(pageUrl)) return attempt(null)
+        var last: BotCheckException? = null
+        for ((index, clients) in YouTubeBotCheck.attemptsFor(pageUrl).withIndex()) {
+            if (index > 0) {
+                cleanPartials(outputDir, prefix)
+                delay(botCheckRetryDelayMs)
+            }
+            try {
+                val file = attempt(clients)
+                YouTubeBotCheck.remember(pageUrl, clients)
+                return file
+            } catch (e: BotCheckException) {
+                runCatching { Log.w(TAG, "Bot-check do YouTube com o cliente ${clients ?: "padrão"}; tentando o próximo.") }
+                last = e
+            }
+        }
+        throw last ?: BotCheckException(YouTubeBotCheck.BOT_CHECK_MESSAGE)
     }
 
     /**
@@ -164,6 +205,10 @@ class YtDlpDownloader(
             throw e
         } catch (e: StallException) {
             // Travamento é rede/servidor, não o aria2c: não repete a espera.
+            throw e
+        } catch (e: BotCheckException) {
+            // Bot-check é do cliente do YouTube, não do aria2c: troca de
+            // cliente em vez de repetir com o downloader nativo.
             throw e
         } catch (t: Throwable) {
             coroutineContext.ensureActive()
@@ -261,6 +306,9 @@ class YtDlpDownloader(
             } catch (e: YoutubeDLException) {
                 coroutineContext.ensureActive()
                 if (stalled.get()) throw stallError()
+                if (YouTubeBotCheck.isBotCheck(e.message) || YouTubeBotCheck.isBotCheck(e.cause?.message)) {
+                    throw BotCheckException(YouTubeBotCheck.BOT_CHECK_MESSAGE)
+                }
                 throw IOException("yt-dlp falhou: ${e.message ?: e.javaClass.simpleName}", e)
             } finally {
                 watchdog.cancel()
@@ -275,6 +323,9 @@ class YtDlpDownloader(
 
     /** Download travado (watchdog) — não dispara o fallback para o nativo. */
     class StallException(message: String) : IOException(message)
+
+    /** v1.0.9: bot-check do YouTube — transitório; troca o cliente do player. */
+    class BotCheckException(message: String) : IOException(message)
 
     private fun stallError(): IOException = StallException(
         "Download travado: o yt-dlp não enviou nenhum progresso em ${stallTimeoutMs / 1000}s. " +
@@ -341,9 +392,11 @@ class YtDlpDownloader(
             outputTemplate: String,
             height: Int?,
             formatIds: String? = null,
-            useAria2c: Boolean = true
+            useAria2c: Boolean = true,
+            playerClients: String? = null
         ): YoutubeDLRequest {
             return YoutubeDLRequest(pageUrl).apply {
+                addPlayerClients(playerClients)
                 formatIds?.trim()?.takeIf { it.isNotEmpty() }?.let { ids ->
                     addOption("-f", "$ids/bv*+ba/b")
                 }
@@ -370,9 +423,11 @@ class YtDlpDownloader(
             pageUrl: String,
             outputTemplate: String,
             bitrateKbps: Int,
-            useAria2c: Boolean = true
+            useAria2c: Boolean = true,
+            playerClients: String? = null
         ): YoutubeDLRequest {
             return YoutubeDLRequest(pageUrl).apply {
+                addPlayerClients(playerClients)
                 addOption("-x")
                 addOption("--audio-format", "mp3")
                 addOption("--audio-quality", "${bitrateKbps}K")
@@ -383,6 +438,13 @@ class YtDlpDownloader(
                 addOption("--restrict-filenames")
                 addOption("--no-playlist")
                 addOption("-o", outputTemplate)
+            }
+        }
+
+        /** v1.0.9: `--extractor-args youtube:player_client=<clientes>` (sem cookies). */
+        private fun YoutubeDLRequest.addPlayerClients(playerClients: String?) {
+            playerClients?.takeIf { it.isNotBlank() }?.let {
+                addOption("--extractor-args", YouTubeBotCheck.extractorArgs(it))
             }
         }
 

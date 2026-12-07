@@ -4,9 +4,54 @@ Aplicativo Android (Kotlin + Jetpack Compose) para baixar vídeos e extrair áud
 a partir de links de várias plataformas. Funciona de verdade: identificação real do link,
 download com progresso, junção de vídeo+áudio com FFmpeg e extração de MP3.
 
-> Status: **v1.0.8 (versionCode 9)** — yt-dlp como caminho primário de
-> extração e download (direção do estudo do Seal 1.13.1,
-> `relatorio-seal-enderecamento-v2.md`). Histórico das versões abaixo.
+> Status: **v1.0.9 (versionCode 10)** — bot-check do YouTube sem "exige
+> login", botão voltar no navegador e picture-in-picture. Histórico abaixo.
+
+## v1.0.9 — bot-check, voltar e picture-in-picture (2026-12-06)
+
+1. **"Exige login" em vídeo público.** O erro real era o bot-check do
+   cliente web do YouTube (`Sign in to confirm you're not a bot`), que o
+   app confundia com login (a mensagem tem "Sign in" e "cookies").
+   - `core/extractors/YouTubeBotCheck.kt` (novo): detecção do bot-check
+     (apóstrofo reto/curvo e `SignInConfirmNotBotException` da NewPipe),
+     restrições reais de login (privado, idade, membros) e a ordem de
+     clientes `android,web` → `android` → `web` → padrão do yt-dlp.
+   - `SocialExtractor`: `--extractor-args "youtube:player_client=…"` na
+     análise; bot-check é transitório e passa ao próximo cliente; mensagem
+     "o YouTube pediu confirmação de robô… tente de novo" (`canRetry`, sem
+     `needsLogin`). `needsLogin` só para privado/idade/membros.
+   - `YtDlpDownloader`: mesma troca de clientes no download (começa pelo
+     cliente que funcionou na análise); bot-check não repete com o
+     downloader nativo.
+   - `YouTubeExtractor` (NewPipe): a `SignInConfirmNotBotException` (que é
+     subclasse de `ContentNotAvailableException` e aparecia como
+     "removido") vira a mesma mensagem de bot-check e é repetida.
+   - Sem cookies, sem tokens, sem JavaScript; `ConnectedAccountsStore`
+     inalterado.
+2. **Voltar no navegador.** `BackHandler` no overlay de login e na aba
+   Navegador (`BrowserScreen`): histórico → PiP (página de vídeo) → fechar
+   / ir para Início; nunca engole o voltar. `BrowserMediaController` (novo):
+   pausa a mídia e os timers das WebViews no `onStop` (fora de PiP) e retoma
+   a visível no `onStart`; navegador oculto (outra aba, overlay por cima)
+   fica pausado. A aba e o overlay deixaram de compartilhar o mesmo
+   `BrowserViewModel`; a URL acompanha a navegação SPA
+   (`doUpdateVisitedHistory`).
+3. **Picture-in-picture.** Manifesto: `supportsPictureInPicture`,
+   `configChanges` com `screenLayout|smallestScreenSize`.
+   `BrowserPipPolicy` (novo): host de plataforma de vídeo (YouTube,
+   Instagram, TikTok, Facebook, X, Vimeo) e página de vídeo pela URL.
+   Voltar numa página de vídeo → PiP; Home com o navegador visível numa
+   plataforma de vídeo → PiP automático (`setAutoEnterEnabled` no Android
+   12+, `onUserLeaveHint` no 8–11). Em PiP só a página aparece (sem barras
+   nem cápsula). Tocar no pop-up volta ao navegador; fechar (X) para o
+   vídeo e fecha o navegador. `HomeScreen.kt` e `LiquidGlass.kt` intactos.
+
+**Verificação:** sem SDK Android aqui. Com Kotlin 2.0.20 + stubs passaram
+62 testes: `YouTubeBotCheckTest` (novo, 8), `BrowserPipPolicyTest` (novo,
+8) e os da v1.0.8 (`YtDlpPrimaryTest`, `YtDlpDownloaderTest`,
+`YtDlpEngineTest`, `YtDlpDisabledFallbackTest`); o `BrowserMediaController`
+foi exercitado com stub de WebView. Não verificados aqui: `BrowserScreen`
+/`MainActivity` (Compose/PiP) e o comportamento real no aparelho.
 
 ## v1.0.8 — yt-dlp primário, como o Seal (2026-12-06)
 

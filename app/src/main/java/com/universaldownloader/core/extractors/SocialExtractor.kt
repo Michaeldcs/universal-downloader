@@ -67,7 +67,10 @@ import okhttp3.OkHttpClient
 class SocialExtractor(
     context: Context,
     httpClient: OkHttpClient,
-    private val engine: YtDlpEngine = YtDlpEngine.get(context)
+    private val engine: YtDlpEngine = YtDlpEngine.get(context),
+    /** v1.0.9: chamada de metadados do yt-dlp (injetável nos testes JVM). */
+    private val infoBlock: (YoutubeDLRequest) -> com.yausername.youtubedl_android.mapper.VideoInfo =
+        { request -> YoutubeDL.getInfo(request) }
 ) : VideoExtractor {
 
     private val appContext = context.applicationContext
@@ -151,7 +154,7 @@ class SocialExtractor(
     ): Pair<String, com.yausername.youtubedl_android.mapper.VideoInfo> {
         var lastError: YoutubeDLException
         try {
-            return url to engine.withEngine { YoutubeDL.getInfo(buildInfoRequest(url)) }
+            return url to fetchInfo(url)
         } catch (e: YoutubeDLException) {
             lastError = e
         }
@@ -161,7 +164,7 @@ class SocialExtractor(
             if (resolved != url) {
                 target = resolved
                 try {
-                    return resolved to engine.withEngine { YoutubeDL.getInfo(buildInfoRequest(resolved)) }
+                    return resolved to fetchInfo(resolved)
                 } catch (e: YoutubeDLException) {
                     lastError = e
                 }
@@ -175,11 +178,39 @@ class SocialExtractor(
             status == YoutubeDL.UpdateStatus.DONE
         }
         if (!recovered) throw lastError
-        return target to engine.withEngine { YoutubeDL.getInfo(buildInfoRequest(target)) }
+        return target to fetchInfo(target)
+    }
+
+    /**
+     * v1.0.9 — metadados do yt-dlp. No YouTube, tenta os clientes em
+     * [YouTubeBotCheck.CLIENT_ATTEMPTS] (android,web → android → web →
+     * padrão do yt-dlp): o bot-check ("Sign in to confirm you're not a
+     * bot") é falha TRANSITÓRIA do cliente web e só passa ao próximo
+     * cliente. Outro erro qualquer sobe na hora. O cliente que funcionou
+     * fica guardado para o download começar por ele.
+     */
+    private suspend fun fetchInfo(url: String): com.yausername.youtubedl_android.mapper.VideoInfo {
+        if (!YouTubeBotCheck.isYouTubeUrl(url)) {
+            return engine.withEngine { infoBlock(buildInfoRequest(url, null)) }
+        }
+        var botCheck: YoutubeDLException? = null
+        for ((index, clients) in YouTubeBotCheck.CLIENT_ATTEMPTS.withIndex()) {
+            if (index > 0) kotlinx.coroutines.delay(YouTubeBotCheck.RETRY_DELAY_MS)
+            try {
+                val info = engine.withEngine { infoBlock(buildInfoRequest(url, clients)) }
+                YouTubeBotCheck.remember(url, clients)
+                return info
+            } catch (e: YoutubeDLException) {
+                if (!YouTubeBotCheck.isBotCheck(errorText(e))) throw e
+                botCheck = e
+            }
+        }
+        throw botCheck ?: YoutubeDLException(YouTubeBotCheck.BOT_CHECK_MESSAGE)
     }
 
     /** Erros em que atualizar/reparar não muda nada (login, privado, removido, DRM). */
     private fun isDefinitiveError(e: YoutubeDLException): Boolean {
+        if (YouTubeBotCheck.isBotCheck(errorText(e))) return false
         val lower = errorText(e).lowercase()
         return lower.contains("drm") || lower.contains("private") ||
             lower.contains("login required") || lower.contains("removed") ||
@@ -209,12 +240,14 @@ class SocialExtractor(
      * acrescenta `--dump-json`, `--no-cache-dir` e `--ffmpeg-location`.
      * Sem cookies e sem login (regra do app).
      */
-    private fun buildInfoRequest(url: String): YoutubeDLRequest =
+    private fun buildInfoRequest(url: String, playerClients: String?): YoutubeDLRequest =
         YoutubeDLRequest(url).apply {
             addOption("--no-playlist")
             addOption("--no-warnings")
             addOption("-R", 1)
             addOption("--socket-timeout", "5")
+            // v1.0.9: cliente do YouTube (android primeiro). Sem cookies.
+            playerClients?.let { addOption("--extractor-args", YouTubeBotCheck.extractorArgs(it)) }
         }
 
     private fun mapInfo(
@@ -289,12 +322,23 @@ class SocialExtractor(
                     "Este conteúdo está protegido por DRM e não pode ser baixado.",
                     platform = platform
                 )
-            lower.contains("login") || lower.contains("log in") || lower.contains("sign in") ||
-                lower.contains("cookies") || lower.contains("private") ||
-                lower.contains("login required") || lower.contains("requires authentication") ->
+            // v1.0.9: bot-check ANTES de qualquer regra de login — a
+            // mensagem dele tem "Sign in" e "cookies", mas o vídeo é
+            // público: falha transitória, nunca needsLogin.
+            YouTubeBotCheck.isBotCheck(raw) ->
                 ExtractionResult.Failure(
-                    "Este conteúdo exige login na plataforma e o app não usa login " +
-                        "nem cookies — só vídeos públicos podem ser baixados.$detail",
+                    YouTubeBotCheck.BOT_CHECK_MESSAGE,
+                    platform = platform,
+                    canRetry = true,
+                    canFallback = true
+                )
+            YouTubeBotCheck.isRealLoginRestriction(raw) || lower.contains("private") ||
+                // Outras plataformas: "log in"/"cookies" no erro = login real.
+                (platform != Platform.YOUTUBE && (lower.contains("login") ||
+                    lower.contains("log in") || lower.contains("sign in") || lower.contains("cookies"))) ->
+                ExtractionResult.Failure(
+                    "Este conteúdo é privado, tem restrição de idade ou é exclusivo de " +
+                        "membros — o app só baixa vídeos públicos (não usa login nem cookies).$detail",
                     needsLogin = true,
                     platform = platform,
                     canFallback = true

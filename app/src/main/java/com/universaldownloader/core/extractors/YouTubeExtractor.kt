@@ -115,11 +115,6 @@ class YouTubeExtractor : VideoExtractor {
                 "Este vídeo é privado e não pode ser baixado.",
                 platform = Platform.YOUTUBE
             )
-        } catch (e: ContentNotAvailableException) {
-            ExtractionResult.Failure(
-                "Este vídeo foi removido ou não está mais disponível.",
-                platform = Platform.YOUTUBE
-            )
         } catch (e: GeographicRestrictionException) {
             ExtractionResult.Failure(
                 "Este vídeo não está disponível na sua região.",
@@ -130,7 +125,35 @@ class YouTubeExtractor : VideoExtractor {
                 "Este é um conteúdo pago e não pode ser baixado.",
                 platform = Platform.YOUTUBE
             )
+        } catch (e: ContentNotAvailableException) {
+            // v1.0.9: a SignInConfirmNotBotException da NewPipe é subclasse
+            // de ContentNotAvailableException — o bot-check aparecia como
+            // "removido". É vídeo público: falha transitória.
+            if (isBotCheckException(e)) {
+                ExtractionResult.Failure(
+                    YouTubeBotCheck.BOT_CHECK_MESSAGE,
+                    platform = Platform.YOUTUBE,
+                    canRetry = true,
+                    canFallback = true
+                )
+            } else {
+                ExtractionResult.Failure(
+                    "Este vídeo foi removido ou não está mais disponível.",
+                    platform = Platform.YOUTUBE
+                )
+            }
         } catch (e: Exception) {
+            // v1.0.9: bot-check da NewPipe (SignInConfirmNotBotException,
+            // "confirme que você não é um robô") — vídeo PÚBLICO, falha
+            // transitória: mesma mensagem do yt-dlp, nunca "exige login".
+            if (isBotCheckException(e)) {
+                return@withContext ExtractionResult.Failure(
+                    YouTubeBotCheck.BOT_CHECK_MESSAGE,
+                    platform = Platform.YOUTUBE,
+                    canRetry = true,
+                    canFallback = true
+                )
+            }
             // runCatching: nos testes JVM o android.util.Log é stub e
             // lança RuntimeException — sem o guarda, o erro REAL da
             // extração seria mascarado pelo stub. No aparelho o Log
@@ -173,12 +196,15 @@ class YouTubeExtractor : VideoExtractor {
                 throw e
             } catch (e: PrivateContentException) {
                 throw e
-            } catch (e: ContentNotAvailableException) {
-                throw e
             } catch (e: GeographicRestrictionException) {
                 throw e
             } catch (e: PaidContentException) {
                 throw e
+            } catch (e: ContentNotAvailableException) {
+                // v1.0.9: bot-check (subclasse) é por requisição — tenta de novo.
+                if (!isBotCheckException(e)) throw e
+                lastError = e
+                if (attempt < 2) delay(1000)
             } catch (e: Exception) {
                 lastError = e
                 if (attempt < 2) delay(1000)
@@ -267,4 +293,10 @@ class YouTubeExtractor : VideoExtractor {
         if (resolution.isNullOrBlank()) return null
         return Regex("(\\d+)p").find(resolution)?.groupValues?.getOrNull(1)?.toIntOrNull()
     }
+
+    /** A exceção (ou alguma causa) é o bot-check do YouTube? Pelo nome da classe e pela mensagem. */
+    private fun isBotCheckException(e: Throwable): Boolean =
+        generateSequence(e) { it.cause }.take(6).any { t ->
+            YouTubeBotCheck.isBotCheck(t.javaClass.simpleName) || YouTubeBotCheck.isBotCheck(t.message)
+        }
 }

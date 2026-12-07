@@ -51,6 +51,13 @@ class BrowserViewModel(initialUrl: String) : ViewModel() {
         _addressBarText.value = url
     }
 
+    /** v1.0.9: URL mudou sem recarregar a página (navegação SPA / pushState). */
+    fun onUrlChanged(url: String) {
+        if (url == _uiState.value.currentUrl) return
+        _uiState.value = _uiState.value.copy(currentUrl = url)
+        _addressBarText.value = url
+    }
+
     fun onProgressChanged(progress: Int) {
         _uiState.value = _uiState.value.copy(
             progress = progress,

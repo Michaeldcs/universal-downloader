@@ -23,7 +23,10 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -48,6 +51,12 @@ import com.universaldownloader.ui.theme.TextSecondary
 
 /**
  * Navegador integrado (WebView) para login nas plataformas.
+ *
+ * v1.0.9: botão voltar do sistema ([BackHandler] → histórico da WebView,
+ * PiP numa página de vídeo, ou fechar — [BrowserPipPolicy]); mídia pausada
+ * quando o navegador fica oculto ou o app vai para o fundo e
+ * picture-in-picture via [BrowserMediaController]. Continua sem ler
+ * cookies e sem injetar JavaScript (o critério do PiP é a URL atual).
  *
  * SEGURANÇA — o que este navegador faz e o que ele NÃO faz:
  *  - Faz: abre a página OFICIAL de login da plataforma e deixa o usuário digitar
@@ -86,7 +95,16 @@ fun BrowserScreen(
     onLoginFinished: (Platform) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
-    viewModel: BrowserViewModel = viewModel { BrowserViewModel(initialUrl) }
+    /** v1.0.9: elo com a Activity (ciclo de vida da mídia + PiP). */
+    mediaController: BrowserMediaController? = null,
+    /** v1.0.9: este navegador é o que está visível (recebe o voltar, toca mídia). */
+    isActive: Boolean = true,
+    // v1.0.9: chave própria por navegador — antes a aba Navegador e o
+    // overlay de login COMPARTILHAVAM o mesmo BrowserViewModel (mesma
+    // chave padrão no ViewModelStore da Activity).
+    viewModel: BrowserViewModel = viewModel(key = "browser-${platform?.name ?: "free"}") {
+        BrowserViewModel(initialUrl)
+    }
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val addressBarText by viewModel.addressBarText.collectAsState()
@@ -104,6 +122,17 @@ fun BrowserScreen(
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     if (url != null) viewModel.onPageStarted(url)
+                }
+
+                // v1.0.9: YouTube/Instagram/TikTok/X navegam por pushState
+                // (SPA) sem onPageStarted — sem isto a URL atual ficava velha
+                // e o voltar/PiP decidiam pela página errada. Só observa a URL.
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    if (view != null && url != null) {
+                        viewModel.onUrlChanged(url)
+                        viewModel.onNavigationStateChanged(view.canGoBack(), view.canGoForward())
+                    }
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -133,7 +162,57 @@ fun BrowserScreen(
         }
     }
 
+    // ------------------------------------------------ v1.0.9: mídia + PiP
+    val inPip = mediaController?.inPip?.value == true
+
+    // Registro da WebView na Activity (pausa no fundo, PiP).
+    DisposableEffect(webView) {
+        mediaController?.register(webView)
+        onDispose { mediaController?.unregister(webView) }
+    }
+
+    // Navegador oculto (outra aba / overlay por cima) não toca mídia.
+    LaunchedEffect(isActive) {
+        if (isActive) webView.onResume() else webView.onPause()
+    }
+
+    // Diz à Activity qual navegador está visível e em que URL (auto-PiP).
+    LaunchedEffect(isActive, uiState.currentUrl) {
+        if (isActive) {
+            mediaController?.setActive(webView, uiState.currentUrl) {
+                // Fechar o pop-up (X): para o vídeo e fecha o navegador.
+                runCatching { webView.onPause() }
+                runCatching { webView.stopLoading() }
+                runCatching { webView.loadUrl(if (platform == null) initialUrl else "about:blank") }
+                onClose()
+            }
+        } else {
+            mediaController?.clearActive(webView)
+        }
+    }
+
+    // Botão voltar do sistema: histórico → PiP (página de vídeo) → fechar.
+    // Nunca engole o voltar.
+    BackHandler(enabled = isActive && !inPip) {
+        val action = BrowserPipPolicy.decideBack(
+            url = webView.url ?: uiState.currentUrl,
+            canGoBack = webView.canGoBack(),
+            pipAvailable = mediaController?.pipAvailable?.invoke() == true
+        )
+        when (action) {
+            BrowserPipPolicy.BackAction.GO_BACK -> webView.goBack()
+            BrowserPipPolicy.BackAction.ENTER_PIP -> {
+                if (mediaController?.requestPip() != true) {
+                    if (webView.canGoBack()) webView.goBack() else onClose()
+                }
+            }
+            BrowserPipPolicy.BackAction.CLOSE -> onClose()
+        }
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
+      // Em PiP só a página (o vídeo) aparece — sem barras nem rodapé.
+      if (!inPip) {
         // --- Barra superior: fechar, voltar, avançar, atualizar (vidro) ---
         Row(
             modifier = Modifier
@@ -212,19 +291,27 @@ fun BrowserScreen(
             )
         }
 
-        // --- WebView (cantos superiores arredondados) ---
+      }
+
+        // --- WebView (cantos superiores arredondados; em PiP, tela toda) ---
         AndroidView(
             factory = { webView },
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .padding(top = 4.dp)
-                .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)),
+            modifier = if (inPip) {
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(top = 4.dp)
+                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+            },
             onRelease = { it.destroy() }
         )
 
         // --- Rodapé: confirmação manual de login ---
-        if (platform != null) {
+        if (platform != null && !inPip) {
             Text(
                 text = "Faça login na página oficial do ${platform.displayName}. " +
                     "O app nunca pede sua senha — digite-a somente aqui, na página da plataforma. " +

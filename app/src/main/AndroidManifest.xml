@@ -19,11 +19,19 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.UniversalDownloader"
         tools:targetApi="31">
+        <!--
+            v1.0.9: picture-in-picture (pop-up flutuante estilo YouTube) para
+            o vídeo do navegador interno. screenLayout|smallestScreenSize em
+            configChanges evitam recriar a Activity (e a WebView, que pararia
+            o vídeo) ao entrar/sair do PiP.
+        -->
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:theme="@style/Theme.UniversalDownloader">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

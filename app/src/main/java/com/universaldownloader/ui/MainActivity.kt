@@ -2,6 +2,9 @@ package com.universaldownloader.ui
 
 import android.Manifest
 import android.app.Application
+import android.app.PictureInPictureParams
+import android.content.res.Configuration
+import android.util.Rational
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -28,11 +31,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.universaldownloader.browser.AccountsScreen
 import com.universaldownloader.browser.AccountsViewModel
+import com.universaldownloader.browser.BrowserMediaController
+import com.universaldownloader.browser.BrowserPipPolicy
 import com.universaldownloader.browser.BrowserScreen
 import com.universaldownloader.core.DownloadRepository
 import com.universaldownloader.core.RepositoryProvider
@@ -58,6 +64,12 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var viewModel: MainViewModel
 
+    /**
+     * v1.0.9: elo com as WebViews do navegador — pausa a mídia no fundo,
+     * sabe qual navegador está visível e em que URL (PiP).
+     */
+    private val browserController = BrowserMediaController()
+
     /** Android 13+: pede a permissão de notificação (progresso do download). */
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* sem ação: é opcional */ }
@@ -73,12 +85,98 @@ class MainActivity : ComponentActivity() {
             }
         }
         viewModel = ViewModelProvider(this, factory)[MainViewModel::class.java]
+        browserController.pipAvailable = { pipSupported() }
+        browserController.pipRequester = { enterPip() }
+        browserController.onActiveChanged = { updatePipParams() }
         handleSharedIntent(intent)
         setContent {
             UniversalDownloaderTheme {
-                MainNavHost(viewModel = viewModel, repository = repository)
+                MainNavHost(
+                    viewModel = viewModel,
+                    repository = repository,
+                    browserController = browserController
+                )
             }
         }
+    }
+
+    // ------------------------------------------- v1.0.9: picture-in-picture
+
+    /** O aparelho suporta PiP (API 26+ e o recurso do sistema). */
+    private fun pipSupported(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    /** Auto-PiP (botão Home): só com o navegador visível numa plataforma de vídeo. */
+    private fun shouldAutoEnterPip(): Boolean {
+        val active = browserController.active
+        return BrowserPipPolicy.shouldAutoEnter(
+            browserVisible = active != null,
+            url = active?.url ?: runCatching { active?.webView?.url }.getOrNull(),
+            pipAvailable = pipSupported()
+        )
+    }
+
+    private fun buildPipParams(): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+            // Sem JS não dá para saber o tamanho do vídeo: 16:9, o padrão
+            // das plataformas (o sistema ainda deixa o usuário redimensionar).
+            .setAspectRatio(Rational(16, 9))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(shouldAutoEnterPip())
+        }
+        return builder.build()
+    }
+
+    /** Entra em PiP (voltar numa página de vídeo). False se não deu. */
+    private fun enterPip(): Boolean {
+        if (!pipSupported()) return false
+        return runCatching { enterPictureInPictureMode(buildPipParams()) }.getOrDefault(false)
+    }
+
+    /**
+     * Android 12+: mantém o `setAutoEnterEnabled` em dia — ligado só
+     * enquanto o navegador está visível numa página de plataforma de vídeo.
+     */
+    private fun updatePipParams() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !pipSupported()) return
+        runCatching { setPictureInPictureParams(buildPipParams()) }
+    }
+
+    /** Android 8–11: botão Home com o navegador numa página de vídeo → PiP. */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && shouldAutoEnterPip()) enterPip()
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        browserController.inPip.value = isInPictureInPictureMode
+        if (!isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED) {
+            // Saiu do PiP com a Activity PARADA = o usuário fechou o pop-up
+            // (X): para o vídeo e fecha o navegador. Tocar no pop-up
+            // (expandir) volta com a Activity iniciada — o navegador segue.
+            browserController.closeAfterPip()
+        }
+    }
+
+    /**
+     * v1.0.9: o app foi para o fundo — pausa a mídia das WebViews (o áudio
+     * não continua com o app minimizado). Em PiP NÃO pausa: o vídeo segue
+     * no pop-up.
+     */
+    override fun onStop() {
+        super.onStop()
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+        if (!inPip) browserController.pauseAll()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        browserController.resumeActive()
     }
 
     /**
@@ -131,7 +229,8 @@ private data class LoginBrowser(val platform: Platform, val url: String)
 @Composable
 private fun MainNavHost(
     viewModel: MainViewModel,
-    repository: DownloadRepository
+    repository: DownloadRepository,
+    browserController: BrowserMediaController
 ) {
     // Pager das 3 abas. beyondViewportPageCount = 1 mantém as vizinhas
     // compostas — o WebView do Navegador não é destruído ao trocar de aba.
@@ -145,6 +244,8 @@ private fun MainNavHost(
         )
     )
     var loginBrowser by remember { mutableStateOf<LoginBrowser?>(null) }
+    // v1.0.9: em picture-in-picture só o vídeo aparece (sem a cápsula).
+    val inPip = browserController.inPip.value
 
     Box(modifier = Modifier.fillMaxSize()) {
         AmbientBackground(modifier = Modifier.fillMaxSize())
@@ -153,8 +254,9 @@ private fun MainNavHost(
             state = pagerState,
             modifier = Modifier
                 .fillMaxSize()
-                .padding(bottom = 104.dp),
-            beyondViewportPageCount = 1
+                .padding(bottom = if (inPip) 0.dp else 104.dp),
+            beyondViewportPageCount = 1,
+            userScrollEnabled = !inPip
         ) { page ->
             when (page) {
                 0 -> HomeScreen(
@@ -168,7 +270,10 @@ private fun MainNavHost(
                     initialUrl = "https://www.google.com",
                     platform = null,
                     onLoginFinished = {},
-                    onClose = { scope.launch { pagerState.animateScrollToPage(0) } }
+                    onClose = { scope.launch { pagerState.animateScrollToPage(0) } },
+                    mediaController = browserController,
+                    // Visível = aba Navegador na tela e sem overlay por cima.
+                    isActive = loginBrowser == null && pagerState.currentPage == 1
                 )
                 else -> AccountsScreen(
                     onOpenBrowser = { platform, loginUrl ->
@@ -198,13 +303,15 @@ private fun MainNavHost(
                             pagerState.animateScrollToPage(if (retried) 0 else 2)
                         }
                     },
-                    onClose = { loginBrowser = null }
+                    onClose = { loginBrowser = null },
+                    mediaController = browserController,
+                    isActive = true
                 )
             }
         }
 
-        // Cápsula flutuante de vidro com a bolha única.
-        LiquidGlassNavBar(
+        // Cápsula flutuante de vidro com a bolha única (oculta em PiP).
+        if (!inPip) LiquidGlassNavBar(
             pagerState = pagerState,
             onSelect = { page ->
                 scope.launch { pagerState.animateScrollToPage(page) }
