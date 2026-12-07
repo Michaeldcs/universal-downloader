@@ -273,6 +273,24 @@ class DirectSocialExtractorTest {
         assertNull(DirectSocialExtractor.parsePinterestHtml(html))
     }
 
+    @Test
+    fun pinterest_directVideoUrlScan_findsMp4WithoutJson() {
+        // v1.0.7 — a página não traz og:video nem os JSONs videoList /
+        // video_list / videoUrls: só o arquivo .mp4 solto no HTML (com
+        // barras escapadas). A varredura direta tem que achar o de maior
+        // altura e ignorar a miniatura .jpg.
+        val html = """
+            <html><head><title>Receita [Video] | Pinterest</title></head><body>
+            <script>{"x":"https:\/\/v1.pinimg.com\/videos\/mc\/720p\/7e\/6f\/a4\/abc.mp4","y":"https://i.pinimg.com/736x/ab/cd/ef/thumb.jpg"}</script>
+            </body></html>
+        """.trimIndent()
+        val data = DirectSocialExtractor.parsePinterestHtml(html)
+        assertNotNull(data)
+        assertEquals("https://v1.pinimg.com/videos/mc/720p/7e/6f/a4/abc.mp4", data!!.videoUrl)
+        assertEquals(720, data.height)
+        assertEquals("video/mp4", data.mimeType)
+    }
+
     // ---------------------------------------------- Facebook: fixtures ---
 
     @Test

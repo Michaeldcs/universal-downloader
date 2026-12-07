@@ -40,6 +40,17 @@ class FfmpegProcessor {
 
     data class FfmpegException(val detail: String) : Exception(detail)
 
+    companion object {
+        /**
+         * User-Agent de navegador desktop para os pedidos HTTP do FFmpeg.
+         * O UA padrão do FFmpeg ("Lavf/...") é barrado por alguns CDNs
+         * (ex.: video.twimg.com do X) e a playlist .m3u8 nem chega a abrir.
+         */
+        private const val BROWSER_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }
+
     /**
      * Mescla [videoFile] (sem áudio) com [audioFile] em [outputFile] (MP4).
      * Retorna true em caso de sucesso.
@@ -95,14 +106,26 @@ class FfmpegProcessor {
     /**
      * Baixa um stream HLS ([hlsUrl] .m3u8) e salva como MP4 em [outputFile].
      * O FFmpeg baixa os segmentos e remuxa; não é só o download da playlist.
+     *
+     * v1.0.7 — sem User-Agent de navegador e sem reconexão, o download HLS
+     * morria no primeiro soluço ou no CDN que barra o UA do FFmpeg (X).
+     * [referer] é a origem da página (ex.: "https://x.com/") quando a
+     * plataforma a exige; null = sem Referer.
      */
     suspend fun downloadHls(
         hlsUrl: String,
         outputFile: File,
         durationSeconds: Long?,
+        referer: String? = null,
         onProgress: suspend (Int) -> Unit
     ): Boolean {
-        val command = "-y -i \"$hlsUrl\" -c copy -bsf:a aac_adtstoasc " +
+        val refererPart = referer?.takeIf { it.isNotBlank() }
+            ?.let { " -referer \"$it\"" } ?: ""
+        val command = "-y -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 " +
+            "-rw_timeout 15000000 -protocol_whitelist file,http,https,tcp,tls,crypto " +
+            "-allowed_extensions ALL " +
+            "-user_agent \"$BROWSER_USER_AGENT\"$refererPart " +
+            "-i \"$hlsUrl\" -c copy -bsf:a aac_adtstoasc " +
             "-movflags +faststart \"${outputFile.absolutePath}\""
         return runFfmpeg(command, durationSeconds, onProgress)
     }

@@ -204,27 +204,35 @@ class DownloadWorker(
             ?: throw IllegalStateException("URL do stream de vídeo não encontrada.")
         val requestedHeight = entity.qualityLabel.filter { it.isDigit() }.toIntOrNull()
 
-        if (isHlsUrl(videoUrl)) {
-            // HLS: o FFmpeg baixa os segmentos e remuxa para MP4.
-            val outputFile = File(tempDir, "output.mp4")
-            val ok = engine.ffmpegProcessor.downloadHls(
-                videoUrl, outputFile, entity.durationSeconds.takeIf { it > 0 }
-            ) { percent -> reporter.report(percent) }
-            if (!ok || !outputFile.exists()) throw IllegalStateException("Falha ao baixar o stream (HLS).")
-            return outputFile
-        }
-
         val errors = mutableListOf<String>()
 
-        // 1) Streams escolhidos na análise.
-        try {
-            return downloadChosenStreams(entity, videoUrl, tempDir, engine, reporter)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            android.util.Log.w("DownloadWorker", "Download direto falhou; tentando o yt-dlp.", t)
-            errors += "direto: ${t.message ?: t.javaClass.simpleName}"
+        if (isHlsUrl(videoUrl)) {
+            // HLS: o FFmpeg baixa os segmentos e remuxa para MP4.
+            // v1.0.7 — o FFmpeg pode falhar (CDN barra o UA, playlist
+            // expirou, etc.): NÃO é terminal. Cai para o yt-dlp e para a
+            // re-extração abaixo, como as outras rotas.
+            val outputFile = File(tempDir, "output.mp4")
+            val ok = runCatching {
+                engine.ffmpegProcessor.downloadHls(
+                    videoUrl, outputFile, entity.durationSeconds.takeIf { it > 0 },
+                    refererFor(entity.sourceUrl)
+                ) { percent -> reporter.report(percent) }
+            }.getOrDefault(false)
+            if (ok && outputFile.exists()) return outputFile
+            android.util.Log.w("DownloadWorker", "HLS via FFmpeg falhou; tentando yt-dlp/re-extração.")
+            errors += "HLS/FFmpeg: falha ao baixar o stream"
             reporter.reset()
+        } else {
+            // 1) Streams escolhidos na análise.
+            try {
+                return downloadChosenStreams(entity, videoUrl, tempDir, engine, reporter)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                android.util.Log.w("DownloadWorker", "Download direto falhou; tentando o yt-dlp.", t)
+                errors += "direto: ${t.message ?: t.javaClass.simpleName}"
+                reporter.reset()
+            }
         }
 
         // 2) yt-dlp (re-resolve os formatos na hora), com conferência da altura.
@@ -510,6 +518,23 @@ class DownloadWorker(
         val lower = url.lowercase()
         val path = lower.substringBefore("?")
         return path.contains(".m3u8") || path.contains("hls_playlist") || path.contains("/manifest/hls")
+    }
+
+    /**
+     * Origem da página para o Referer do FFmpeg no download HLS (v1.0.7):
+     * alguns CDNs (ex.: video.twimg.com do X) exigem o Referer da
+     * plataforma. Null = o FFmpeg não manda Referer.
+     */
+    private fun refererFor(sourceUrl: String): String? {
+        val host = runCatching { java.net.URL(sourceUrl).host.lowercase() }.getOrNull()
+            ?: return null
+        return when {
+            host.contains("x.com") || host.contains("twitter") -> "https://x.com/"
+            host.contains("facebook") || host.contains("fb.watch") -> "https://www.facebook.com/"
+            host.contains("pinterest") || host.contains("pin.it") -> "https://www.pinterest.com/"
+            host.contains("vimeo") -> "https://vimeo.com/"
+            else -> null
+        }
     }
 
     /** % de uma fase: downloaded/total mapeado para 0..[weight]. Sem total, devolve 0. */

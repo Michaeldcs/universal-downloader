@@ -62,7 +62,15 @@ class SocialExtractor(
             host == "facebook.com" || host.endsWith(".facebook.com") ||
             host == "fb.watch" || host.endsWith(".fb.watch") ||
             host == "x.com" || host.endsWith(".x.com") ||
-            host == "twitter.com" || host.endsWith(".twitter.com")
+            host == "twitter.com" || host.endsWith(".twitter.com") ||
+            // v1.0.7 — fallback do yt-dlp: YouTube quando o NewPipe falha
+            // (ex.: Shorts que o extrator não resolve) e Pinterest quando
+            // o parse direto não acha o vídeo no pin.
+            host == "youtube.com" || host.endsWith(".youtube.com") ||
+            host == "youtu.be" || host == "youtube-nocookie.com" ||
+            host.endsWith(".youtube-nocookie.com") ||
+            host == "pinterest.com" || host.endsWith(".pinterest.com") ||
+            host == "pin.it" || host.endsWith(".pin.it")
     }
 
     override suspend fun extract(url: String): ExtractionResult = withContext(Dispatchers.IO) {
@@ -82,8 +90,8 @@ class SocialExtractor(
             val resolvedUrl = shareLinkResolver.resolve(url)
             // 2) Aguarda o yt-dlp ficar pronto (até 60s) em vez de falhar
             //    com "tente novamente" quando a inicialização ainda não
-            //    terminou. O YouTube não passa por aqui (NewPipe), então
-            //    esta espera só afeta as plataformas sociais.
+            //    terminou. v1.0.7: YouTube e Pinterest também passam por
+            //    aqui como fallback (NewPipe/parse direto falhou).
             when (val ready = engine.awaitReady()) {
                 is YtDlpEngine.State.Disabled -> return@withContext engineUnavailableFailure(platform)
                 is YtDlpEngine.State.Failed -> return@withContext ExtractionResult.Failure(
@@ -118,6 +126,8 @@ class SocialExtractor(
             host.contains("instagram") -> Platform.INSTAGRAM
             host.contains("facebook") || host.contains("fb.watch") -> Platform.FACEBOOK
             host.contains("x.com") || host.contains("twitter") -> Platform.X
+            host.contains("youtube") || host.contains("youtu.be") -> Platform.YOUTUBE
+            host.contains("pinterest") || host.contains("pin.it") -> Platform.PINTEREST
             else -> Platform.UNKNOWN
         }
     }
@@ -225,10 +235,16 @@ class SocialExtractor(
                 fps = format.fps.takeIf { it > 0 }
             )
             val existing = byHeight[height]
-            // Prefere MP4; entre iguais, o de maior tamanho estimado.
+            // v1.0.7 — o yt-dlp devolve HLS (.m3u8) com ext "mp4" (ex.: X):
+            // o MP4 progressivo baixa direto por OkHttp; o HLS precisa do
+            // FFmpeg e falha mais. Prefere progressivo na mesma altura; HLS
+            // só fica quando não há progressivo naquela altura.
+            val isHls = formatUrl.contains(".m3u8")
+            val existingIsHls = existing?.url?.contains(".m3u8") == true
             if (existing == null ||
-                (mime == "video/mp4" && existing.mimeType != "video/mp4") ||
-                (mime == existing.mimeType && (size ?: 0L) > (existing.sizeBytes ?: 0L))
+                (existingIsHls && !isHls) ||
+                (!existingIsHls && !isHls && mime == "video/mp4" && existing.mimeType != "video/mp4") ||
+                (existingIsHls == isHls && mime == existing.mimeType && (size ?: 0L) > (existing.sizeBytes ?: 0L))
             ) {
                 byHeight[height] = mapped
             }

@@ -489,7 +489,45 @@ class DirectSocialExtractor(private val client: OkHttpClient) : VideoExtractor {
                     thumbnailUrl = data.thumbnailUrl ?: ogImage
                 )
             }
+            // 5) v1.0.7 — varredura direta por arquivo de vídeo do CDN.
+            parsePinterestDirectVideoUrls(html)?.let { data ->
+                return data.copy(
+                    title = data.title ?: title,
+                    thumbnailUrl = data.thumbnailUrl ?: ogImage
+                )
+            }
             return null
+        }
+
+        /**
+         * Último recurso: varredura direta por URLs de arquivo de vídeo do
+         * CDN do Pinterest (`v.pinimg.com` / `i.pinimg.com/videos`) no HTML
+         * — quando a página não traz mais os JSONs `videoList`/`video_list`
+         * (o Pinterest muda o formato com frequência). Pega o MP4 de maior
+         * altura declarada na URL (`/720p/`, `/1280x720/`).
+         */
+        internal fun parsePinterestDirectVideoUrls(html: String): PinterestData? {
+            val flat = html.replace("\\/", "/")
+            val regex = Regex("https://(?:v\\d*|i)\\.pinimg\\.com/[^\"'\\s\\\\]+\\.mp4")
+            var best: PinterestData? = null
+            for (match in regex.findAll(flat)) {
+                val videoUrl = match.value
+                val height = Regex("/(\\d+)p/").find(videoUrl)
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?: Regex("/(\\d+)x(\\d+)/").find(videoUrl)
+                        ?.groupValues?.getOrNull(2)?.toIntOrNull()
+                    ?: 0
+                val data = PinterestData(
+                    videoUrl = videoUrl,
+                    height = height.takeIf { it in 1..2160 } ?: 0,
+                    mimeType = "video/mp4",
+                    title = null,
+                    thumbnailUrl = null,
+                    durationSeconds = 0
+                )
+                if (best == null || data.height > best.height) best = data
+            }
+            return best
         }
 
         /** Título do pin: a parte antes de " | " (o resto são interesses relacionados). */

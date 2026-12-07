@@ -79,7 +79,10 @@ class YouTubeExtractor : VideoExtractor {
                 return@withContext ExtractionResult.Failure(
                     "Não foi encontrado nenhum formato baixável para este vídeo. " +
                         "Ele pode estar protegido por DRM ou indisponível.",
-                    platform = Platform.YOUTUBE
+                    platform = Platform.YOUTUBE,
+                    // v1.0.7 — o yt-dlp ainda pode achar formatos que o
+                    // NewPipe não viu; deixa o registro tentar o próximo.
+                    canFallback = true
                 )
             }
 
@@ -144,8 +147,14 @@ class YouTubeExtractor : VideoExtractor {
             }
             ExtractionResult.Failure(
                 "Não foi possível analisar este link do YouTube. " +
-                    "Verifique o link e a sua conexão e tente novamente.",
-                platform = Platform.YOUTUBE
+                    "Verifique o link e a sua conexão e tente novamente. " +
+                    // v1.0.7 — a classe da exceção vai no texto para o
+                    // diagnóstico (o usuário manda o print); e o yt-dlp
+                    // ainda pode resolver o link quando o NewPipe falha.
+                    "(${e.javaClass.simpleName})",
+                platform = Platform.YOUTUBE,
+                canRetry = true,
+                canFallback = true
             )
         }
     }
